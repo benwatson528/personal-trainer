@@ -26,7 +26,7 @@ llm:
   temperature: 0.4
   max_tokens: 4096
   # USD per million tokens — used only for cost logging in pt.log.
-  price_in: 1.00        # anthropic/claude-haiku-4.5
+  price_in: 1.00
   price_out: 5.00
 
 strong_generation:
