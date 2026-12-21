@@ -5,7 +5,6 @@ __pycache__/
 *.egg-info/
 .idea/
 .env
-secrets/
 logs/
 pt.log
 TODO
