@@ -75,23 +75,23 @@ def _parse_weight(raw: str) -> float | None:
 def _nearest_loadable(
     equipment: Equipment, bar_weight: float, target: float, span: int = 60
 ) -> float | None:
-    """Closest loadable barbell weight to `target`, preferring the lighter one.
+    """Closest loadable barbell weight to `target`, rounding UP only.
 
-    Searches outward in units of the inventory's own granularity, so the
-    suggestion is always a weight the athlete can actually put on the bar and
-    is genuinely the nearest one rather than merely the nearest at some coarser
-    step. Every candidate is still verified with `_plate_loads` before being
-    returned, so a coarser or wrong step could only cost precision, never
-    correctness.
+    Never returns a weight lighter than the target. Snaps the target UP to the
+    inventory's own granularity first, then searches outward — so every
+    candidate is on the step grid and can be buildable. Every candidate is
+    verified with `_plate_loads` before being returned.
     """
     sizes = [p for p in equipment.plates if p.weight > 0 and p.count >= 2]
     step = float(_gcd([_frac(p.weight) for p in sizes])) if sizes else 0.5
+    # Snap target UP to the step grid so candidates land on buildable values.
+    snapped = math.ceil(target / step) * step
     for offset in range(0, span + 1):
-        for candidate in (target - offset * step, target + offset * step):
-            if candidate <= bar_weight:
-                continue
-            if _plate_loads(equipment, bar_weight, candidate):
-                return round(candidate, 2)
+        candidate = snapped + offset * step
+        if candidate <= bar_weight:
+            continue
+        if _plate_loads(equipment, bar_weight, candidate):
+            return round(candidate, 2)
     return None
 
 
@@ -178,30 +178,49 @@ def _round_to(value: float, step: float) -> float:
     return round(math.floor(value / step + 0.5) * step, 2)
 
 
-def round_to_loadable(equipment: Equipment, exercise_name: str, target: float) -> float:
+def _round_up(value: float, step: float = 0.5) -> float:
+    """Round UP to the nearest multiple of `step` (never lighter)."""
+    if step <= 0:
+        return round(value, 2)
+    return round(math.ceil(value / step) * step, 2)
+
+
+def round_to_loadable(
+    equipment: Equipment, exercise_name: str, target: float,
+    adjustments: list | None = None,
+) -> float:
     """Nearest weight the athlete can actually load for this exercise.
 
-    The generator computes an exact target and then rounds it here, so every
-    prescribed working weight is buildable with the owned kit:
+    Rounds UP to the nearest buildable weight (never lighter) so the athlete
+    never has to reduce a prescribed load. When the implement cannot be told
+    from the exercise name, or the inventory is empty/unknown, falls back to
+    the nearest 0.5kg rather than guessing a plate combination that may not exist.
 
-    - Dumbbell work snaps to a dumbbell the athlete owns.
-    - Barbell work snaps to a weight buildable from the owned plates.
-    - When the implement cannot be told from the exercise name, or the
-      inventory is empty/unknown, fall back to the nearest 0.5kg rather than
-      guessing a plate combination that may not exist.
+    If `adjustments` is given, appends (exercise_name, original_target, rounded)
+    whenever the rounded weight differs from the target, so the caller can
+    report what changed.
     """
     target = max(0.0, float(target))
     kind = implement_of(exercise_name)
     if kind == "Dumbbell":
-        nearest = _nearest_dumbbell(equipment, target)
-        return nearest if nearest is not None else _round_to(target, 0.5)
-    if kind == "Barbell":
+        # Round up: smallest owned dumbbell at or above target.
+        if equipment.dumbbells:
+            candidates = [d for d in equipment.dumbbells if d >= target - 1e-9]
+            result = min(candidates) if candidates else _round_up(target, 0.5)
+        else:
+            result = _round_up(target, 0.5)
+    elif kind == "Barbell":
         bar_weight = equipment.bars.get("barbell")
         if bar_weight is not None:
             nearest = _nearest_loadable(equipment, bar_weight, target)
-            if nearest is not None:
-                return nearest
-    return _round_to(target, 0.5)
+            result = nearest if nearest is not None else _round_up(target, 0.5)
+        else:
+            result = _round_up(target, 0.5)
+    else:
+        result = _round_up(target, 0.5)
+    if adjustments is not None and abs(result - target) > 1e-9:
+        adjustments.append((exercise_name, target, result))
+    return result
 
 
 def resolve_column(header: list[str], schema: StrongSchema | None, name: str) -> int | None:

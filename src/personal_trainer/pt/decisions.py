@@ -238,7 +238,7 @@ def _workout_blocks(header: list[str], data: list[list[str]]) -> list[tuple[str,
     """All distinct (label, date, id) workout blocks in the export.
 
     A block = a run of rows sharing the same (date, workout name). The
-    history mixes programmes (J&T, PHUL, Rowing A/B...), so reconciliation
+    history mixes programmes, so reconciliation
     must be able to search within programme-specific blocks rather than
     assuming the newest row belongs to the programme being reconciled.
     """
@@ -249,7 +249,7 @@ def _workout_blocks(header: list[str], data: list[list[str]]) -> list[tuple[str,
         return None
 
     date_i = col("Date")
-    # Strong uses "Workout"/"Workout Name"; Concept2 Logbook uses "Description".
+    # Strong uses "Workout"/"Workout Name".
     name_i = col("Workout Name", "Workout", "Description")
     if date_i is None or name_i is None:
         return []

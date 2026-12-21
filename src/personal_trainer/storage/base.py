@@ -1,8 +1,8 @@
 """Storage backend protocol.
 
 The application is a thin intelligent layer over files that already exist
-(spec section 3). All file access (programme references, Strong/Concept2
-history, session records, state) goes through this interface so the storage
+(spec section 3). All file access (programme references, Strong history,
+session records, state) goes through this interface so the storage
 medium can be swapped without touching PT logic.
 """
 

@@ -20,7 +20,7 @@ llm:
   provider: openrouter
   base_url: https://openrouter.ai/api/v1
   # Replaceable without changing PT architecture.
-  model: anthropic/claude-haiku-4.5
+  model: anthropic/claude-haiku-5.5
   # Name of the environment variable that provides the LLM API key.
   api_key_env: OPENROUTER_API_KEY
   temperature: 0.4

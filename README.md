@@ -1,7 +1,7 @@
 # AI Personal Trainer
 
 A self-hosted, conversational AI personal trainer. The PT manages concurrent
-training programmes (J&T 2.0 for lifting, Beginner Pete Plan for rowing),
+training programmes (J&T 2.0 for lifting),
 recommends what to do today, generates Strong-compatible workout CSVs, and
 records how each session actually went — a thin intelligent layer over files
 that already exist.
@@ -39,8 +39,6 @@ in the CSV). It reads the completed CSV and condenses it into a session YAML in
 the lifting history the next plan reads — and the notes the difficulty step reads
 next time.
 
-Rowing follows the same lifecycle but is simpler: there is no template and no
-generated CSV, so steps 3 and 4 are advice and recording only.
 
 Feedback lives **only** in the session YAML. It cannot be recorded outside a
 post-workout conversation, and that is deliberate: a note is always tied to the
@@ -322,11 +320,10 @@ programme pointer in `training_state.yaml` already says which programme is
 active, its modality, and where it sits — that is enough, and the persona tells
 the model not to reach for `read_history` to decide.
 
-That matters because the source export mixes rowing sessions in with the
-lifting ones, so raw history is a genuinely bad signal for modality: it invites
-planning the wrong session. `recommend_session` is a required `recommended_modality`
-argument, and it returns history **only** for a lifting request. A rowing turn
-therefore sends no lifting history and spends no LLM calls generating anything.
+That matters because raw history is a bad signal for modality: it invites
+planning the wrong session. `recommend_session` is a required
+`recommended_modality` argument, and it returns history **only** for a lifting
+request.
 
 The reference and history are pulled in once a specific session is being planned
 — not before.

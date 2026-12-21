@@ -310,10 +310,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "'what should I do today' question rather than answering from history. "
                 "Python works out the next programme position, reads the athlete's recent "
                 "notes to score how hard to push each movement, then builds the workout "
-                "from the coded J&T 2.0 ruleset. Generates a Strong CSV, validates it, "
+                "from the coded J&T 2.0 ruleset. Generates a Strong CSV, validates it "
+                "(including that every weight is loadable from the athlete's equipment), "
                 "saves it to generated/strong/ and returns saved_path — so the user gets "
                 "an importable file, not prose. Returns the position, the per-exercise "
-                "difficulty scores and any movements skipped."
+                "difficulty scores and any movements skipped. If a prescribed weight is "
+                "not loadable, the result carries errors naming a nearest achievable "
+                "alternative — tell the user and ask before accepting a different load."
             ),
             "parameters": {
                 "type": "object",
@@ -517,8 +520,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": (
                             "Session id for that week, taken from the programme reference. "
-                            "J&T 2.0 uses 'day_1'..'day_4'. Pete Plan uses 'day_1'..'day_3' "
-                            "and 'optional_day_1'..'optional_day_4'."
+                            "J&T 2.0 uses 'day_1'..'day_4'."
                         ),
                     },
                     "description": {
@@ -536,9 +538,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "out_of_cycle": {
                         "type": "boolean",
                         "description": (
-                            "Set true when the sessions done were NOT part of the programme "
-                            "(e.g. an off-plan easy row after illness). Leaves the programme "
-                            "position untouched instead of advancing it."
+                            "Set true when the sessions done were NOT part of the programme. "
+                            "Leaves the programme position untouched instead of advancing it."
                         ),
                     },
                 },
@@ -801,6 +802,7 @@ class ToolExecutor:
                 "skipped": gen_result.skipped,
                 "request_overrides": gen_result.request_overrides,
                 "unmatched_requests": gen_result.unmatched_requests,
+                "adjustments": gen_result.adjustments,
                 "saved_path": None,
             }
             if gen_result.success and gen_result.csv:
@@ -872,6 +874,7 @@ class ToolExecutor:
             "skipped": result.skipped,
             "request_overrides": result.request_overrides,
             "unmatched_requests": result.unmatched_requests,
+            "adjustments": result.adjustments,
             "saved_path": None,
         }
         if result.success and result.csv:
@@ -1229,7 +1232,7 @@ class ToolExecutor:
         if cached and cached.latest_confirmed_workout:
             previous = cached.latest_confirmed_workout.model_dump(exclude_none=True)
 
-        # Off-plan work (easy row after illness, etc.) must not advance position.
+        # Off-plan work must not advance position.
         if args.get("out_of_cycle"):
             return {
                 "ok": True,

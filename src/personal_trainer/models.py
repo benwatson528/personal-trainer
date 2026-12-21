@@ -15,7 +15,6 @@ from pydantic import BaseModel, Field
 class ProgrammePosition(BaseModel):
     """Where in a programme a confirmed workout sits.
 
-    For Pete Plan: week=8, session="optional_day_4".
     For J&T 2.0: week=3, session="day_1" (T1 lower A).
     """
 

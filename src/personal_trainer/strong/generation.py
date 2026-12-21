@@ -63,6 +63,9 @@ class GenerationResult:
     # notes-based difficulty scores. Kept separate so the coach can explain why.
     request_overrides: dict[str, int] = field(default_factory=dict)
     unmatched_requests: list[str] = field(default_factory=list)
+    # (exercise, original_target_kg, rounded_kg) for any weight rounded up
+    # because it wasn't loadable from the athlete's equipment.
+    adjustments: list[tuple[str, float, float]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     message: str = ""
 
@@ -152,6 +155,7 @@ class StrongGenerationService:
                 skipped=workout.skipped,
                 request_overrides=intents.overrides,
                 unmatched_requests=intents.unmatched,
+                adjustments=workout.adjustments,
                 message="Generation produced an invalid Strong CSV; no file was saved.",
             )
 
@@ -169,6 +173,7 @@ class StrongGenerationService:
             skipped=workout.skipped,
             request_overrides=intents.overrides,
             unmatched_requests=intents.unmatched,
+            adjustments=workout.adjustments,
             message=self._summary_message(workout, intents),
         )
 
@@ -233,6 +238,10 @@ class StrongGenerationService:
             bits.append("not programmed today: " + ", ".join(intents.unmatched))
         if workout.skipped:
             bits.append("skipped: " + ", ".join(workout.skipped))
+        if workout.adjustments:
+            bits.append("rounded up for equipment: " + ", ".join(
+                f"{name} {orig:g}kg→{adj:g}kg" for name, orig, adj in workout.adjustments
+            ))
         suffix = f" ({'; '.join(bits)})" if bits else ""
         return f"Generated {workout.label}{suffix}."
 

@@ -170,11 +170,13 @@ def test_accessory_uses_the_most_recent_matching_reps_without_rescaling():
 def test_barbell_weights_round_to_loadable_plates(equipment):
     # 97.5 = 20kg bar + 25 + 25 + 15 + 10 + 2.5.
     assert round_to_loadable(equipment, "Squat (Barbell)", 97.4) == pytest.approx(97.5)
-    assert round_to_loadable(equipment, "Squat (Barbell)", 97.6) == pytest.approx(97.5)
+    # Rounds UP: 97.6 isn't buildable, next buildable above it is 98.5kg.
+    assert round_to_loadable(equipment, "Squat (Barbell)", 97.6) == pytest.approx(98.5)
 
 
 def test_dumbbell_weights_snap_to_an_owned_dumbbell(equipment):
-    assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 23.0) == pytest.approx(22.5)
+    # Rounds UP to the nearest owned dumbbell at or above target.
+    assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 23.0) == pytest.approx(25.0)
     assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 24.0) == pytest.approx(25.0)
 
 

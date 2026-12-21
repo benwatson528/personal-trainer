@@ -77,6 +77,9 @@ class Workout:
     rows: list[SetRow] = field(default_factory=list)
     difficulty: dict[str, int] = field(default_factory=dict)
     skipped: list[str] = field(default_factory=list)
+    # (exercise, original_target_kg, rounded_kg) for any weight that had to be
+    # rounded up because it wasn't loadable from the athlete's equipment.
+    adjustments: list[tuple[str, float, float]] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------- schedule
@@ -163,8 +166,11 @@ def rm_attempt_weight(tm: float, reps: int) -> float:
     return tm * 30.0 / (30.0 + reps)
 
 
-def _round(equipment: Equipment, exercise: str, target: float) -> float:
-    return round_to_loadable(equipment, exercise, target)
+def _round(
+    equipment: Equipment, exercise: str, target: float,
+    adjustments: list | None = None,
+) -> float:
+    return round_to_loadable(equipment, exercise, target, adjustments)
 
 
 def _tm_for(training_maxes: dict[str, float], key: str | None) -> float:
@@ -219,17 +225,18 @@ def estimate_mrs_weight(
 
 
 def _t1_rows(
-    lift: Lift, week_table: rules.T1Week, multiplier: float, tm: float, equipment: Equipment
+    lift: Lift, week_table: rules.T1Week, multiplier: float, tm: float,
+    equipment: Equipment, adjustments: list | None = None,
 ) -> list[SetRow]:
     work = rm_attempt_weight(tm, week_table.reps) * multiplier
     rows: list[SetRow] = []
     for fraction in rules.T1_WARMUP_FRACTIONS[: rules.WARMUP_SETS["T1"]]:
         rows.append(
-            SetRow(lift.name, "W", _round(equipment, lift.name, work * fraction),
+            SetRow(lift.name, "W", _round(equipment, lift.name, work * fraction, adjustments),
                    None, rules.WARMUP_REST, "Warmup")
         )
     rows.append(
-        SetRow(lift.name, "1", _round(equipment, lift.name, work),
+        SetRow(lift.name, "1", _round(equipment, lift.name, work, adjustments),
                week_table.reps, rules.TIER_REST["T1"], "RM set")
     )
     if week_table.drop_sets:
@@ -241,7 +248,7 @@ def _t1_rows(
                 SetRow(
                     lift.name,
                     str(index + 2),
-                    _round(equipment, lift.name, drop),
+                    _round(equipment, lift.name, drop, adjustments),
                     week_table.drop_reps,
                     rules.TIER_REST["T1"],
                     "Drop set — optional AMRAP" if last else "Drop set",
@@ -251,15 +258,16 @@ def _t1_rows(
 
 
 def _t2a_rows(
-    lift: Lift, week_table: rules.T2aWeek, multiplier: float, tm: float, equipment: Equipment
+    lift: Lift, week_table: rules.T2aWeek, multiplier: float, tm: float,
+    equipment: Equipment, adjustments: list | None = None,
 ) -> list[SetRow]:
     target = tm * week_table.percent * multiplier
-    weight = _round(equipment, lift.name, target)
+    weight = _round(equipment, lift.name, target, adjustments)
     rows = [
         SetRow(
             lift.name,
             "W",
-            _round(equipment, lift.name, target * rules.T2A_WARMUP_FRACTION),
+            _round(equipment, lift.name, target * rules.T2A_WARMUP_FRACTION, adjustments),
             None,
             rules.WARMUP_REST,
             "Warmup",
@@ -279,9 +287,10 @@ def _mrs_rows(
     multiplier: float,
     equipment: Equipment,
     history: list[dict],
+    adjustments: list | None = None,
 ) -> list[SetRow]:
     base = estimate_mrs_weight(history, lift.name, target_rm, equipment)
-    weight = _round(equipment, lift.name, base * multiplier)
+    weight = _round(equipment, lift.name, base * multiplier, adjustments)
     note = f"{lift.tier} MRS working set"
     return [
         SetRow(lift.name, str(i), weight, target_rm, rules.tier_rest(lift.tier), note)
@@ -310,6 +319,7 @@ def prescribe(
     t2_rm, t3_rm = rules.MRS_WEEKS[tw]
     scores = dict(difficulty or {})
     history = history or []
+    adjustments: list[tuple[str, float, float]] = []
 
     label = f"{programme_name} - Week {week} Day {day}"
     workout = Workout(label=label, week=week, day=day)
@@ -325,23 +335,26 @@ def prescribe(
 
         if lift.tier == "T1":
             workout.rows += _t1_rows(
-                lift, t1_table, multiplier, _tm_for(training_maxes, lift.tm), equipment
+                lift, t1_table, multiplier, _tm_for(training_maxes, lift.tm), equipment,
+                adjustments,
             )
         elif lift.tier == "T2a":
             if t2a_table is None:
                 continue
             workout.rows += _t2a_rows(
-                lift, t2a_table, multiplier, _tm_for(training_maxes, lift.tm), equipment
+                lift, t2a_table, multiplier, _tm_for(training_maxes, lift.tm), equipment,
+                adjustments,
             )
         elif lift.tier in ("T2b", "T2c"):
             if t2_rm is None:
                 continue
-            workout.rows += _mrs_rows(lift, t2_rm, multiplier, equipment, history)
+            workout.rows += _mrs_rows(lift, t2_rm, multiplier, equipment, history, adjustments)
         else:  # T3a / T3b
             if t3_rm is None:
                 continue
-            workout.rows += _mrs_rows(lift, t3_rm, multiplier, equipment, history)
+            workout.rows += _mrs_rows(lift, t3_rm, multiplier, equipment, history, adjustments)
 
+    workout.adjustments = adjustments
     return workout
 
 

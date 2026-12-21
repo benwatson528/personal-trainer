@@ -530,28 +530,28 @@ def test_summarise_session_is_registered(executor):
 def test_summarise_session_prefers_the_name_on_the_rows(executor, storage, stub_llm):
     """The export's Workout column is the record; the caller's hint is a guess.
 
-    These disagree in real data — rows for 2026-09-01 read 'Rowing A' while the
-    caller may pass 'Rowing B'. Trusting the hint would mislabel the summary and
+    These disagree in real data — rows for 2026-09-01 read 'Upper' while the
+    caller may pass 'Lower'. Trusting the hint would mislabel the summary and
     name the file wrongly.
     """
     # Create a CSV with a different workout name for 2026-09-01
     from pathlib import Path
     data_dir = Path(executor._storage.root)
     rows = [UPLOAD_HEADER] + [
-        "2026-09-01 18:00:00,Europe/London (+01:00),Rowing A,3000,,Bench Press (Barbell),1,90,4,,,,,,",
+        "2026-09-01 18:00:00,Europe/London (+01:00),Upper,3000,,Bench Press (Barbell),1,90,4,,,,,,",
     ]
     path = data_dir / "completed" / "strong" / "2026-09-01_strong.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(rows) + "\n")
 
-    _queue(stub_llm, "```yaml\nworkout: 'Rowing A'\nBench Press (Barbell): ['90x4']\n```")
+    _queue(stub_llm, "```yaml\nworkout: 'Upper'\nBench Press (Barbell): ['90x4']\n```")
     result = executor.execute("summarise_session", {
-        "programme_id": "jnt_2", "date": "2026-09-01", "workout": "Rowing B",
+        "programme_id": "jnt_2", "date": "2026-09-01", "workout": "Lower",
     })
     assert result["ok"], result
-    assert result["workout"] == "Rowing A"
-    assert "workout: Rowing A" in storage.read(result["saved_path"])
-    assert "rowing_a" in result["saved_path"]
+    assert result["workout"] == "Upper"
+    assert "workout: Upper" in storage.read(result["saved_path"])
+    assert "upper" in result["saved_path"]
 
 
 def test_summarise_session_falls_back_to_the_hint_when_no_name_given(executor, storage, stub_llm):

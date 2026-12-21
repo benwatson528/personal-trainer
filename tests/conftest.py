@@ -45,7 +45,7 @@ def data_dir(tmp_path: Path) -> Path:
     """Copy of the committed fixture tree; tests mutate the copy, not the source.
 
     The tree carries the deterministic baseline state, the J&T reference and day
-    templates, and a synthetic Concept2 export — so the suite is self-contained
+    templates, and a deterministic baseline state — so the suite is self-contained
     and never reads the repo-root data/ mirror or Google Drive.
 
     It contains no pending prescription and no generated/session output, so
