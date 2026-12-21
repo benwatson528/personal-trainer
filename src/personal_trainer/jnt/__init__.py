@@ -11,6 +11,7 @@ from __future__ import annotations
 from . import rules
 from .difficulty import score_difficulty
 from .intents import IntentResult, parse_request
+from .summary import parse_session_position, summarise_cycle
 from .engine import (
     DIFFICULTY_MULTIPLIER,
     NEUTRAL_SCORE,
@@ -30,6 +31,8 @@ __all__ = [
     "score_difficulty",
     "IntentResult",
     "parse_request",
+    "parse_session_position",
+    "summarise_cycle",
     "DIFFICULTY_MULTIPLIER",
     "NEUTRAL_SCORE",
     "SKIP_SCORE",

@@ -317,6 +317,25 @@ class SessionSummaries:
                 return True
         return False
 
+    def has_session(self, date: str, workout: str) -> bool:
+        """Check whether this exact date + workout has already been recorded.
+
+        Two sessions can share a date (e.g. an AM row and a PM lift), so bulk
+        import must not skip one just because the date is already present.
+        """
+        expected = f"{self._folder}/{str(date)[:10]}_{_slug(workout)}.yaml"
+        if self._storage.exists(expected):
+            return True
+        target_date = str(date)[:10]
+        target_workout = str(workout or "").strip()
+        for record in self.records(limit=0):
+            if (
+                str(record.get("date", ""))[:10] == target_date
+                and str(record.get("workout", "")).strip() == target_workout
+            ):
+                return True
+        return False
+
 
 def _yaml_scalar(value: str) -> str:
     """Quote a scalar only when YAML would otherwise misread it."""

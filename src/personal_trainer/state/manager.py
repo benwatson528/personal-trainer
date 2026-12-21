@@ -69,6 +69,21 @@ class StateManager:
         self.save(state)
         return state
 
+    def reset_progress(self, programme_id: str) -> TrainingState:
+        """Clear the cached position and pending workout so progress restarts.
+
+        This does NOT touch session history, training maxes or preferences: the
+        athlete's notes are still available when the next workout is generated.
+        """
+        state = self.load()
+        if programme_id not in state.programmes:
+            raise KeyError(f"Unknown programme: {programme_id}")
+        programme = state.programmes[programme_id]
+        programme.latest_confirmed_workout = None
+        programme.pending_workout = None
+        self.save(state)
+        return state
+
     def add_memory_preference(self, programme_id: str, preference: str) -> TrainingState:
         state = self.load()
         if programme_id not in state.programmes:

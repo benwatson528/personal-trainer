@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from ..equipment import load_equipment_from_storage
 from ..integrations.llm import LLMClient
+from ..jnt import next_session, summarise_cycle
 from ..programmes.manager import ProgrammeManager
 from ..config import Settings
 from ..sessions import SessionSummaries
@@ -149,6 +150,39 @@ def _workout_rows_to_text(extracted: dict, max_rows: int = 40) -> str:
     return out.getvalue().rstrip("\n")
 
 
+def _workout_blocks(csv_text: str, source: str = "") -> list[dict]:
+    """Split a Strong export into (date, workout) blocks for bulk import.
+
+    Only the Date and Workout columns are read, and only to identify which rows
+    belong to which session. Weight/rep interpretation stays with the LLM, as
+    in the single-session flow.
+    """
+    reader = csv.DictReader(io.StringIO(csv_text))
+    header = list(reader.fieldnames or [])
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    order: list[tuple[str, str]] = []
+    for row in reader:
+        day = str(row.get("Date") or "")[:10].strip()
+        workout = str(row.get("Workout") or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", day) or not workout:
+            continue
+        key = (day, workout)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(row)
+    return [
+        {
+            "source": source,
+            "date": day,
+            "workout": workout,
+            "header": header,
+            "rows": grouped[(day, workout)],
+        }
+        for day, workout in order
+    ]
+
+
 def _recommend_note(has_history: bool) -> str:
     """Guidance for reading the recommendation payload.
 
@@ -228,6 +262,30 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "exercise": {"type": "string", "description": "Filter to only this exercise (e.g. 'Squat (Barbell)')"}
                 },
                 "required": ["programme_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cycle_summary",
+            "description": (
+                "Summarise a J&T 2.0 cycle (current by default): markdown tables of "
+                "sessions so far and per-lift targets, plus a narrative of how the cycle "
+                "is going and what the programmed end-of-cycle lifts will be. Python "
+                "computes every week, weight and projection from the coded ruleset and "
+                "the athlete's recorded sessions; the assistant only presents the result."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "programme_id": {"type": "string", "default": "jnt_2"},
+                    "cycle": {
+                        "type": "integer",
+                        "description": "Optional absolute cycle number (1 = weeks 1-12). Defaults to the current cycle.",
+                    },
+                },
+                "required": [],
             },
         },
     },
@@ -380,6 +438,59 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "import_sessions",
+            "description": (
+                "Backfill session records from every workout in the programme's "
+                "uploaded Strong CSVs. Skips dates/workouts already in sessions/. "
+                "Use when the athlete says they have several completed workouts "
+                "that never made it into their history, not for a single session "
+                "where they want to give feedback (use summarise_session for that). "
+                "Does not change programme position or pending prescriptions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "programme_id": {"type": "string"},
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "List what would be imported without writing.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of missing workouts to import.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_cycle",
+            "description": (
+                "Reset a programme to the start of a fresh cycle. Use ONLY when the "
+                "athlete explicitly asks to restart/reset/start again from Week 1 Day 1. "
+                "Do not use it merely because they finished a cycle — normal progression "
+                "continues automatically. Clears the cached last workout and pending "
+                "prescription, so the next recommend_session generates Week 1 Day 1. "
+                "Session history, training maxes and preferences are preserved."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "programme_id": {
+                        "type": "string",
+                        "description": "Programme to restart. Defaults to the active programme.",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "set_programme_position",
             "description": (
                 "Set where the user is in a programme when the cached pointer is wrong — "
@@ -481,6 +592,8 @@ class ToolExecutor:
             "read_state": self._read_state,
             "read_programme": self._read_programme,
             "read_history": self._read_history,
+            "cycle_summary": self._cycle_summary,
+            "start_cycle": self._start_cycle,
             "read_reference": self._read_reference,
             "recommend_session": self._recommend_session,
             "generate_strong_workout": self._generate_strong_workout,
@@ -488,6 +601,7 @@ class ToolExecutor:
             "save_strong_workout": self._save_strong_workout,
             "reconcile_workout": self._reconcile_workout,
             "summarise_session": self._summarise_session,
+            "import_sessions": self._import_sessions,
             "update_state": self._update_state,
             "set_programme_position": self._set_programme_position,
         }
@@ -561,6 +675,38 @@ class ToolExecutor:
             "programme_id": programme.id,
             "history": history,
         }
+
+    def _cycle_summary(self, args: dict) -> dict:
+        """Deterministic cycle tables and narrative for the active J&T programme."""
+        programme_id = args.get("programme_id")
+        if not programme_id:
+            active = self._active_ids()
+            if not active:
+                raise ToolError("No active lifting programme to summarise.")
+            programme_id = active[0]
+        programme_id = str(programme_id)
+        validate_programme_id(programme_id, self._active_ids())
+        programme = self._programmes.get(programme_id)
+        if programme is None or programme.id != "jnt_2":
+            raise ToolError("Cycle summaries are only available for J&T 2.0.")
+
+        cached = self._state.load().programmes.get(programme_id)
+        latest = cached.latest_confirmed_workout if cached else None
+        equipment = load_equipment_from_storage(
+            self._storage, self._settings.folders.equipment_config
+        )
+        try:
+            summary = summarise_cycle(
+                programme_name=programme.name,
+                training_maxes=programme.training_maxes or {},
+                equipment=equipment,
+                latest_workout=latest,
+                history_records=self._sessions.records(0),
+                cycle=args.get("cycle"),
+            )
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+        return {"ok": True, "programme_id": programme_id, **summary}
 
     def _read_reference(self, args: dict) -> dict:
         """Read the raw programme reference document (for LLM reasoning)."""
@@ -852,7 +998,6 @@ class ToolExecutor:
         extracted = _extract_latest_workout(history_csv)
         if not extracted["rows"]:
             raise ToolError("History file is empty or no workout found")
-        workout_name_from_csv = extracted["workout_name"]
 
         # After successful summarisation, update the stored hash so future
         # duplicate uploads are rejected.
@@ -868,8 +1013,10 @@ class ToolExecutor:
 
         hint = args.get("workout") or ""
         feedback = str(args.get("feedback") or "").strip()
+        return self._summarise_rows(extracted, date, hint=hint, feedback=feedback)
 
-        # Convert extracted rows to CSV text for the prompt (bounded)
+    def _summarise_rows(self, extracted: dict, date: str, hint: str = "", feedback: str = "") -> dict:
+        """Condense one already-isolated workout block into a session YAML."""
         rows = _workout_rows_to_text(extracted, self._settings.session_summary.summary_rows)
         if not rows:
             raise ToolError("Extracted workout has no rows")
@@ -878,12 +1025,9 @@ class ToolExecutor:
             f"Condense the session trained on {date}"
             + (f" ({hint})" if hint else "")
             + ".\n\nThe rows below are from the training app's export for the workout "
-            f"'{workout_name_from_csv}'. Strong appends workouts to the bottom, "
-            "so these rows are the complete session. "
-            f"Find every row whose Date begins with {date} — the Date column "
-            "carries a time as well as the day, so match on the date part only. "
-            "A workout name repeats across separate sessions, so the date, not "
-            "the name, is what identifies a session.\n\n"
+            f"'{extracted['workout_name']}'. All rows shown belong to that one session. "
+            f"Find every set row whose Date begins with {date} — the Date column "
+            "carries a time as well as the day, so match on the date part only.\n\n"
             f"{rows}\n"
         )
         if feedback:
@@ -910,6 +1054,158 @@ class ToolExecutor:
         except ValueError as exc:
             return {"ok": False, "error": f"Session summary rejected: {exc}"}
         return {"ok": True, "saved_path": path, "date": date, "workout": workout}
+
+    def import_from_csv_texts(
+        self,
+        sources: list[tuple[str, str]],
+        programme_id: str | None = None,
+        dry_run: bool = False,
+        limit: int = 0,
+    ) -> dict:
+        """Import every missing (date, workout) block from Strong CSV exports.
+
+        This is the shared implementation for the chatbot tool and the CLI
+        script. `sources` is (source_name, csv_text); feeding local files through
+        here keeps the tool path and the script path identical. No state is
+        changed: this only fills the condensed history used for difficulty and
+        accessory loads.
+        """
+        if not programme_id:
+            active = self._active_ids()
+            if not active:
+                raise ToolError("No active programme to import sessions for.")
+            programme_id = active[0]
+        programme_id = str(programme_id)
+        validate_programme_id(programme_id, self._active_ids())
+
+        blocks: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for source, csv_text in sources:
+            for block in _workout_blocks(csv_text, source=source):
+                key = (block["date"], block["workout"])
+                if key in seen:
+                    continue  # newest export wins; later files repeat the same session
+                seen.add(key)
+                blocks.append(block)
+        blocks.sort(key=lambda b: (b["date"], b["source"], b["workout"]))
+
+        imported: list[dict] = []
+        skipped: list[dict] = []
+        errors: list[dict] = []
+        for block in blocks:
+            date, workout = block["date"], block["workout"]
+            if self._sessions.has_session(date, workout):
+                skipped.append({"date": date, "workout": workout, "source": block["source"]})
+                continue
+            if limit and len(imported) >= limit:
+                break
+            if dry_run:
+                imported.append({
+                    "date": date, "workout": workout, "source": block["source"],
+                    "would_import": True,
+                })
+                continue
+            extracted = {
+                "workout_name": workout,
+                "rows": block["rows"],
+                "header": block["header"],
+            }
+            result = self._summarise_rows(extracted, date, hint=workout)
+            if result.get("ok"):
+                imported.append({
+                    "date": date, "workout": workout, "source": block["source"],
+                    "saved_path": result["saved_path"],
+                })
+            else:
+                errors.append({
+                    "date": date, "workout": workout, "source": block["source"],
+                    "error": result.get("error", "unknown error"),
+                })
+        return {
+            "ok": not errors,
+            "programme_id": programme_id,
+            "sources": [source for source, _ in sources],
+            "found": len(blocks),
+            "imported": imported,
+            "skipped": skipped,
+            "errors": errors,
+            "dry_run": dry_run,
+            "note": (
+                "Session records only. Programme position and pending prescriptions "
+                "were not changed."
+            ),
+        }
+
+    def _import_sessions(self, args: dict) -> dict:
+        """Tool wrapper: import missing workouts from the configured upload folder."""
+        programme_id = args.get("programme_id")
+        if programme_id is None:
+            active = self._active_ids()
+            if not active:
+                raise ToolError("No active programme to import sessions for.")
+            programme_id = active[0]
+        programme_id = str(programme_id)
+        validate_programme_id(programme_id, self._active_ids())
+        programme = self._programmes.get(programme_id)
+        if programme is None:
+            raise ToolError(f"Unknown programme: {programme_id}")
+
+        folder = programme.completed_workouts_folder
+        if not folder:
+            raise ToolError(
+                f"No completed_workouts_folder configured for {programme_id}. Set it "
+                "in config/programmes.yaml."
+            )
+        try:
+            files = self._storage.list_files(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            files = []
+        csv_files = sorted((f for f in files if f.lower().endswith(".csv")), reverse=True)
+        sources = [(path, self._storage.read(path)) for path in csv_files]
+        return self.import_from_csv_texts(
+            sources,
+            programme_id=programme_id,
+            dry_run=bool(args.get("dry_run", False)),
+            limit=int(args.get("limit", 0) or 0),
+        )
+
+    def _start_cycle(self, args: dict) -> dict:
+        """Restart a programme at Week 1 Day 1 without losing session history."""
+        programme_id = args.get("programme_id")
+        if not programme_id:
+            active = self._active_ids()
+            if not active:
+                raise ToolError("No active programme to restart.")
+            programme_id = active[0]
+        programme_id = str(programme_id)
+        validate_programme_id(programme_id, self._active_ids())
+
+        state = self._state.load()
+        if programme_id not in state.programmes:
+            raise ToolError(f"No cached state for programme: {programme_id}")
+        cached = state.programmes[programme_id]
+        previous = (
+            cached.latest_confirmed_workout.model_dump(exclude_none=True)
+            if cached.latest_confirmed_workout
+            else None
+        )
+        had_pending = cached.pending_workout is not None
+
+        state = self._state.reset_progress(programme_id)
+        week, day = next_session(state.programmes.get(programme_id))
+        return {
+            "ok": True,
+            "programme_id": programme_id,
+            "previous_position": previous,
+            "pending_cleared": had_pending,
+            "next_session": {"week": week, "day": day},
+            "history_preserved": self._sessions.count(),
+            "note": (
+                "Programme progress reset. Call recommend_session now to build "
+                "Week 1 Day 1; session history, training maxes and preferences "
+                "were not deleted."
+            ),
+        }
 
     def _set_programme_position(self, args: dict) -> dict:
         """Correct the cached programme pointer when the user trained off-PT.

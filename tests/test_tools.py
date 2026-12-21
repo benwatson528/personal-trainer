@@ -307,12 +307,92 @@ def test_unknown_tool_returns_error(executor):
 def test_definitions_cover_spec_capabilities(executor):
     names = {d["function"]["name"] for d in executor.definitions}
     expected = {
-        "read_state", "read_programme", "read_history",
-        "recommend_session", "generate_strong_workout",
+        "read_state", "read_programme", "read_history", "cycle_summary",
+        "start_cycle", "recommend_session", "generate_strong_workout",
         "validate_strong_csv", "save_strong_workout", "summarise_session",
         "update_state", "set_programme_position",
     }
     assert expected <= names
+
+
+# --- cycle_summary ---------------------------------------------------------
+
+
+def test_cycle_summary_tool_returns_tables_and_end_of_cycle_targets(executor, storage):
+    """The chat tool presents Python's tables; it never asks the LLM to add them."""
+    from personal_trainer.sessions import SessionSummaries
+
+    sessions = SessionSummaries(storage, "sessions")
+    sessions.save(
+        "2026-01-01", "J&T 2.0 - Week 1 Day 1",
+        "workout_notes: felt good\nSquat (Barbell): ['60x5', '97.5x10']\n",
+    )
+    sessions.save(
+        "2026-01-02", "J&T 2.0 - Week 2 Day 1",
+        "Squat (Barbell): ['60x5', '100x8']\n",
+    )
+    executor.execute("set_programme_position", {
+        "programme_id": "jnt_2", "week": 2, "session": "day_1",
+        "label": "J&T 2.0 - Week 2 Day 1", "date": "2026-01-02",
+    })
+
+    result = executor.execute("cycle_summary", {})
+    assert result["ok"], result
+    assert result["cycle"] == 1
+    assert result["facts"]["recorded_sessions"] == 2
+    assert "| Week | Day | Date | Workout | Top T1 set | Notes |" in result["summary_md"]
+    assert "Wk 10 5RM" in result["summary_md"]
+    assert "130kg at 1RM in week 12" in result["narrative"]
+    assert "felt good" in result["narrative"]
+
+    invalid = executor.execute("cycle_summary", {"cycle": 0})
+    assert not invalid["ok"]
+    assert "positive integer" in invalid["error"]
+
+
+# --- start_cycle -----------------------------------------------------------
+
+
+def test_start_cycle_tool_resets_progress_and_next_session(executor, storage):
+    """A fresh-cycle reset clears pointers, not the notes used for scoring."""
+    from personal_trainer.sessions import SessionSummaries
+    from test_strong_generation import VALID_CSV
+
+    SessionSummaries(storage, "sessions").save(
+        "2026-06-01", "J&T 2.0 - Week 6 Day 2",
+        "Squat (Barbell): ['100x5']\n",
+    )
+    executor.execute("set_programme_position", {
+        "programme_id": "jnt_2", "week": 6, "session": "day_2",
+        "label": "J&T 2.0 - Week 6 Day 2", "date": "2026-06-01",
+    })
+    executor.execute("save_strong_workout", {
+        "programme_id": "jnt_2", "csv": VALID_CSV,
+        "label": "J&T 2.0 - Week 6 Day 3", "date": SESSION_DATE,
+    })
+
+    result = executor.execute("start_cycle", {})
+    assert result["ok"], result
+    assert result["previous_position"]["programme_position"]["week"] == 6
+    assert result["pending_cleared"] is True
+    assert result["next_session"] == {"week": 1, "day": 1}
+    assert result["history_preserved"] == 1
+
+    cached = executor.execute("read_state", {})["state"]["programmes"]["jnt_2"]
+    assert cached.get("latest_confirmed_workout") is None
+    assert cached.get("pending_workout") is None
+
+    recommendation = executor.execute("recommend_session", {})
+    generated = recommendation["strong_generation"]
+    assert generated["ok"], generated
+    assert (generated["week"], generated["day"]) == (1, 1)
+    assert generated["label"] == "J&T 2.0 - Week 1 Day 1"
+
+
+def test_start_cycle_rejects_unknown_programme(executor):
+    result = executor.execute("start_cycle", {"programme_id": "jnt_3"})
+    assert not result["ok"]
+    assert "not active" in result["error"].lower()
 
 
 # --- summarise_session -----------------------------------------------------

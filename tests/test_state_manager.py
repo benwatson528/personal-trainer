@@ -45,6 +45,23 @@ def test_update_unknown_programme_raises(state_manager):
         state_manager.update_latest_confirmed("unknown", WorkoutRef())
 
 
+def test_reset_progress_clears_pointers(state_manager):
+    state_manager.update_latest_confirmed(
+        "jnt_2",
+        WorkoutRef(
+            id="2026-10-02:W6D2", date="2026-10-02", label="J&T 2.0 - Week 6 Day 2",
+            programme_position={"week": 6, "session": "day_2"},
+        ),
+    )
+    state_manager.set_pending("jnt_2", WorkoutRef(label="J&T 2.0 - Week 6 Day 3"))
+
+    state = state_manager.reset_progress("jnt_2")
+    cached = state.programmes["jnt_2"]
+    assert cached.latest_confirmed_workout is None
+    assert cached.pending_workout is None
+    assert cached.active is True
+
+
 def test_add_memory_preference_dedupes(state_manager, storage, data_dir):
     # Use a programme manager that reads from the temp copy
     pm = ProgrammeManager.from_file(data_dir / "config" / "programmes.yaml")
