@@ -116,31 +116,46 @@ def test_recommend_session_saves_generated_workout(executor, storage):
 def test_recommend_session_surfaces_the_difficulty_it_applied(
     executor, stub_llm, storage
 ):
-    """The per-exercise difficulty the LLM chose must reach the assistant.
+    """The per-exercise difficulty must reach the assistant.
 
-    The persona promises to explain what it pushed or backed off and why; the
-    scores are computed inside the generator, so they have to be surfaced.
+    The LLM figures out explicit intent: it returns final scores plus the
+    explicit overrides and any unmatched lifts. Score 5 (push ~5% harder) and
+    score 2 (much lighter) come only from an explicit request; score 3 (10%
+    lighter) can be deduced from notes; 4 is neutral/unsure.
     """
     from personal_trainer.sessions import SessionSummaries
 
     SessionSummaries(storage, "sessions").save(
         "2026-06-23", "J&T 2.0 - 4", "Squat (Barbell): ['97.5x10']\n"
     )
+    # The LLM (stubbed) reads "push squats" and returns a final score of 5
+    # plus it in the explicit-override map.
     stub_llm.responses = [
-        make_llm_response(json.dumps({"scores": {"Squat (Barbell)": 4}})),
+        make_llm_response(json.dumps({
+            "scores": {"Squat (Barbell)": 5},
+            "requested": {"Squat (Barbell)": 5},
+        })),
     ]
     result = executor.execute("recommend_session", {
-        "user_request": "what next?", "recommended_modality": "lifting",
+        "user_request": "push squats", "recommended_modality": "lifting",
     })
     gen = result["strong_generation"]
     assert gen["ok"], gen
-    assert gen["difficulty"]["Squat (Barbell)"] == 4
+    # Score 5 is surfaced as an explicit override the coach can explain.
+    assert gen["difficulty"]["Squat (Barbell)"] == 5
+    assert gen["request_overrides"] == {"Squat (Barbell)": 5}
     assert gen["label"] == "J&T 2.0 - Week 1 Day 1"
     assert (gen["week"], gen["day"]) == (1, 1)
 
 
-def test_recommend_session_surfaces_request_overrides(executor):
+def test_recommend_session_surfaces_request_overrides(executor, stub_llm):
     """An explicit 'skip X' must reach the assistant as a request, not a guess."""
+    stub_llm.responses = [
+        make_llm_response(json.dumps({
+            "scores": {"Squat (Barbell)": 1},
+            "requested": {"Squat (Barbell)": 1},
+        })),
+    ]
     result = executor.execute("recommend_session", {
         "user_request": "skip squats", "recommended_modality": "lifting",
     })

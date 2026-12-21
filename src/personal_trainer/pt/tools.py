@@ -218,7 +218,7 @@ def _recommend_note(has_history: bool) -> str:
     parts.append(
         "When recommending, say where the next session sits in the programme "
         "(e.g. 'Week 1 Day 1'). The generator runs the programme ruleset itself; "
-        "if strong_generation.difficulty names any exercises scored other than 3, "
+        "if strong_generation.difficulty names any exercises scored other than 4, "
         "tell the user which movements were pushed harder or backed off and why. "
         "Scores in strong_generation.request_overrides came from the athlete's "
         "own request — say so rather than blaming the notes. If "

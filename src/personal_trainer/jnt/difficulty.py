@@ -1,19 +1,25 @@
 """Difficulty modifier: the LLM's only job in workout generation.
 
-The LLM reads the athlete's recent training notes and returns one difficulty
-score (1-5) per movement for the next session. That is the whole model
-contribution. Everything else — exercise selection, set/rep schemes, weight
-arithmetic, rounding to the athlete's own kit, serialisation — is Python, from
-the coded J&T 2.0 ruleset in :mod:`personal_trainer.jnt.rules`.
+The LLM reads the athlete's recent training notes AND their explicit request
+for the session, and returns one difficulty score (1-5) per movement. That is
+the whole model contribution. Everything else — exercise selection, set/rep
+schemes, weight arithmetic, rounding to the athlete's own kit, serialisation —
+is Python, from the coded J&T 2.0 ruleset in :mod:`personal_trainer.jnt.rules`.
 
-    1 = skip the movement
-    2 = back off ~2.5%
-    3 = exactly as programmed (default)
-    4 = push ~2.5% harder
-    5 = push ~5% harder
+The score scale:
+
+    1 = skip the movement (explicit request only — "skip squats")
+    2 = ~50% lighter (explicit request only — "much lighter", injured, long break)
+    3 = ~10% lighter (deducible from recent notes, e.g. tired/run down)
+    4 = exactly as programmed (the default, almost always — and when unsure)
+    5 = ~5% harder (explicit request only — "push it", "hard day")
+
+The LLM never deduces 1, 2 or 5 from notes alone; those exist only as explicit
+requests. It may deduce 3 from notes. When the request and the notes conflict,
+the explicit request wins. Anything ambiguous defaults to 4.
 
 A flaky call, an empty history or an unparseable response all fall back to
-score 3, so generation never fails because the model could not be reached.
+score 4, so generation never fails because the model could not be reached.
 """
 
 from __future__ import annotations
@@ -21,54 +27,62 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass, field
 
 from ..integrations.llm import LLMClient
 
 logger = logging.getLogger("personal_trainer.jnt.difficulty")
 
+# The full score range the LLM is allowed to return. 1/2/5 require an explicit
+# request; 3 may come from notes; 4 is the neutral default and the unsure fallback.
 MIN_SCORE = 1
 MAX_SCORE = 5
-NEUTRAL_SCORE = 3
-
-_SYSTEM = """You read an athlete's recent training notes and decide how hard to push each exercise in their next session.
-
-For each exercise, return a difficulty score from 1 to 5:
- 1 = skip it entirely
- 2 = back off (about 2.5% lighter)
- 3 = exactly as programmed
- 4 = push a little harder (about 2.5% heavier)
- 5 = push harder (about 5% heavier)
-
-Judge ONLY from what the athlete wrote in their notes: how sessions felt, niggles
-and pain, form cues, grip, energy, sleep, and anything they asked to fix. The
-weights and reps are context only — do NOT do any arithmetic and do NOT try to
-choose loads.
-
-Be conservative. A note about a different movement — or a general comment such
-as poor sleep — is NOT a reason to change every movement. Change a movement only
-when the notes name that movement, or when there is an explicit whole-session
-statement ("everything felt heavy", "take it easy today"). Do not generalise a
-niggle to movements it does not obviously involve. When a movement has no
-specific note, return 3, not a guess.
-
-Return JSON only, exactly: {"scores": {"<exercise>": <1-5>, ...}} with one entry
-for every exercise listed. Nothing else."""
+NEUTRAL_SCORE = 4
 
 
-def _clamp(value) -> int:
-    try:
-        score = int(value)
-    except (TypeError, ValueError):
-        return NEUTRAL_SCORE
-    if score < MIN_SCORE or score > MAX_SCORE:
-        return NEUTRAL_SCORE
-    return score
+@dataclass
+class DifficultyResult:
+    """Per-exercise difficulty plus what the athlete explicitly asked for."""
+
+    # Final score (1-5) for every exercise, combining notes and the request.
+    scores: dict[str, int] = field(default_factory=dict)
+    # Only the exercises the athlete explicitly asked to change (score != 4).
+    requested: dict[str, int] = field(default_factory=dict)
+    # Exercises named in the request but not programmed that day.
+    unmatched: list[str] = field(default_factory=list)
 
 
-def _parse_scores(content: str) -> dict:
-    """Pull the {exercise: score} mapping out of a model response."""
+_SYSTEM = """You read an athlete's recent training notes and their explicit request for the session, and decide how hard to push each exercise in their next session.
+
+Return a difficulty score from 1 to 5 for every exercise listed:
+  1 = skip it entirely (ONLY if they explicitly asked to skip it)
+  2 = back off about 50% (ONLY if they explicitly asked to go much lighter, or said they are injured or haven't trained in a long while)
+  3 = back off about 10% (use this when the notes suggest they are tired, run down, or coming back after a break)
+  4 = exactly as programmed (the default; use this when unsure, or when there is no clear reason)
+  5 = push about 5% harder (ONLY if they explicitly asked to push harder / go hard / increase)
+
+Rules:
+- From the notes alone you may only return 3 (tired/run down) or 4 (neutral). Never 1, 2 or 5 from notes — those need an explicit request.
+- If the athlete's request names a movement and asks for something (skip, much lighter, go easy/light, push/harder), apply that to that movement. That request overrides the notes.
+- A whole-session statement ("light day", "hard day", "much lighter today") applies to every movement.
+- Judge ONLY from what they wrote: how sessions felt, niggles and pain, form cues, energy, sleep, and their explicit request. The weights and reps are context only — do NOT do any arithmetic and do NOT try to choose loads.
+- Be conservative. A note about a different movement is NOT a reason to change every movement. When a movement has no specific note, return 4, not a guess.
+- If you cannot tell, return 4. Never invent a skip or a push.
+
+Return JSON only, exactly:
+{"scores": {"<exercise>": <1-5>, ...},
+ "requested": {"<exercise>": <1-5>, ...},
+ "unmatched": ["<exercise name they mentioned that isn't programmed today>", ...]}
+
+with one entry in "scores" for every exercise listed. "requested" lists only
+the movements whose score came from an explicit request (not from notes), and
+"unmatched" lists any movement they named that is not programmed today. Nothing else."""
+
+
+def _parse_scores(content: str) -> DifficultyResult:
+    """Pull the scores/requested/unmapped out of a model response."""
     if not content:
-        return {}
+        return DifficultyResult()
     candidates = []
     fenced = re.search(r"```(?:json)?\s*\n(.*?)```", content, re.DOTALL)
     if fenced:
@@ -81,10 +95,32 @@ def _parse_scores(content: str) -> dict:
             continue
         if not isinstance(parsed, dict):
             continue
-        scores = parsed.get("scores", parsed)
-        if isinstance(scores, dict):
-            return scores
-    return {}
+        raw_scores = parsed.get("scores", {})
+        if not isinstance(raw_scores, dict):
+            raw_scores = {}
+        scores = {}
+        for exercise, value in raw_scores.items():
+            scores[str(exercise)] = _clamp(value)
+        requested_raw = parsed.get("requested", {})
+        requested = {}
+        if isinstance(requested_raw, dict):
+            for exercise, value in requested_raw.items():
+                if str(exercise) in scores:
+                    requested[str(exercise)] = _clamp(value)
+        unmatched_raw = parsed.get("unmatched", [])
+        unmatched = [str(u) for u in unmatched_raw] if isinstance(unmatched_raw, list) else []
+        return DifficultyResult(scores=scores, requested=requested, unmatched=unmatched)
+    return DifficultyResult()
+
+
+def _clamp(value) -> int:
+    try:
+        score = int(value)
+    except (TypeError, ValueError):
+        return NEUTRAL_SCORE
+    if score < MIN_SCORE or score > MAX_SCORE:
+        return NEUTRAL_SCORE
+    return score
 
 
 def score_difficulty(
@@ -95,23 +131,40 @@ def score_difficulty(
     day: int,
     exercises: list[str],
     history_text: str,
-) -> dict[str, int]:
-    """Return a 1-5 difficulty score for every exercise in the next session."""
+    user_request: str = "",
+) -> DifficultyResult:
+    """Return a 1-5 difficulty score for every exercise in the next session.
+
+    The LLM considers both the recent notes and the athlete's explicit request.
+    Scores 1/2/5 require an explicit request; 3 may be deduced from notes;
+    4 is the neutral default and the unsure fallback. Returns a
+    :class:`DifficultyResult` with the final scores, the explicit overrides,
+    and any named-but-not-programmed lifts.
+    """
     if not exercises:
-        return {}
+        return DifficultyResult()
     neutral = {exercise: NEUTRAL_SCORE for exercise in exercises}
-    if not history_text.strip():
-        # No notes to read: programmed verbatim.
-        return neutral
+
+    # No notes and no explicit request: nothing to read, so don't spend a call.
+    if not history_text.strip() and not (user_request and user_request.strip()):
+        return DifficultyResult(scores=neutral)
 
     listing = "\n".join(f"- {exercise}" for exercise in exercises)
+    request_block = (
+        f"The athlete's explicit request for this session:\n\"{user_request}\"\n\n"
+        if user_request and user_request.strip()
+        else "The athlete has no specific request for this session.\n\n"
+    )
+
     prompt = (
         f"Next session: {programme_name} Week {week} Day {day}.\n\n"
         f"Score every one of these movements:\n{listing}\n\n"
         "The athlete's recent sessions, newest first. Their notes are what "
         "matter — read them closely:\n\n"
         f"{history_text}\n\n"
-        'Answer with JSON only: {"scores": {"<exercise>": 1-5, ...}}'
+        f"{request_block}"
+        'Answer with JSON only: {"scores": {"<exercise>": 1-5, ...}, '
+        '"requested": {...}, "unmatched": [...]}'
     )
     try:
         response = llm.complete(
@@ -123,10 +176,19 @@ def score_difficulty(
         )
     except Exception as exc:  # a flaky call must not block the workout
         logger.warning("difficulty: LLM call failed: %s", exc)
-        return neutral
+        return DifficultyResult(scores=neutral)
 
-    scores = _parse_scores(getattr(response, "content", "") or "")
-    if not scores:
+    result = _parse_scores(getattr(response, "content", "") or "")
+    if not result.scores:
         logger.warning("difficulty: could not parse a score map; using neutral scores")
-        return neutral
-    return {exercise: _clamp(scores.get(exercise, NEUTRAL_SCORE)) for exercise in exercises}
+        return DifficultyResult(scores=neutral)
+
+    # Ensure every exercise has a score (default neutral) and requested only
+    # contains exercises that exist and differ from neutral.
+    scores = {exercise: result.scores.get(exercise, NEUTRAL_SCORE) for exercise in exercises}
+    requested = {
+        exercise: score
+        for exercise, score in result.requested.items()
+        if exercise in scores and score != NEUTRAL_SCORE
+    }
+    return DifficultyResult(scores=scores, requested=requested, unmatched=result.unmatched)

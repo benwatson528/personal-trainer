@@ -35,8 +35,13 @@ BROKEN_CSV = (
 )
 
 
-def scores(mapping: dict) -> object:
-    return make_llm_response(json.dumps({"scores": mapping}))
+def scores(mapping: dict, requested: dict | None = None, unmatched: list | None = None) -> object:
+    payload = {"scores": mapping}
+    if requested is not None:
+        payload["requested"] = requested
+    if unmatched is not None:
+        payload["unmatched"] = unmatched
+    return make_llm_response(json.dumps(payload))
 
 
 def _note_a_session(storage, body="Squat (Barbell): ['97.5x10']\n"):
@@ -56,8 +61,8 @@ def test_generate_produces_a_valid_csv_without_history(strong_service, stub_llm)
     assert (result.week, result.day) == (1, 1)
     assert result.csv is not None
     assert validate_strong_csv(result.csv, strong_service.schema("jnt_2")) == []
-    # Programmed verbatim: every movement scored 3.
-    assert set(result.difficulty.values()) == {3}
+    # Programmed verbatim: every movement scored 4 (neutral).
+    assert set(result.difficulty.values()) == {4}
     assert stub_llm.calls == []
 
 
@@ -66,10 +71,12 @@ def test_difficulty_scores_come_from_the_notes(strong_service, storage, stub_llm
         storage,
         "workout_notes: felt strong\nSquat (Barbell): ['60x5', '97.5x10']\n",
     )
-    stub_llm.responses = [scores({"Squat (Barbell)": 5})]
+    stub_llm.responses = [scores({"Squat (Barbell)": 5}, requested={"Squat (Barbell)": 5})]
     result = strong_service.generate("jnt_2")
     assert result.success, result.errors
+    # The LLM may ask to push harder (explicit request), and it is surfaced.
     assert result.difficulty["Squat (Barbell)"] == 5
+    assert result.request_overrides == {"Squat (Barbell)": 5}
     # The prompt the model saw carried the athlete's note.
     prompt = stub_llm.calls[0]["messages"][-1]["content"]
     assert "felt strong" in prompt
@@ -79,11 +86,17 @@ def test_difficulty_scores_come_from_the_notes(strong_service, storage, stub_llm
 
 def test_score_one_skips_the_movement(strong_service, storage, stub_llm):
     _note_a_session(storage)
-    stub_llm.responses = [scores({"Squat (Barbell)": 1})]
-    result = strong_service.generate("jnt_2")
+    stub_llm.responses = [scores(
+        {"Squat (Barbell)": 1},
+        requested={"Squat (Barbell)": 1},
+    )]
+    result = strong_service.generate("jnt_2", user_request="skip squats")
     assert result.success, result.errors
     assert "Squat (Barbell)" in result.skipped
     assert "Squat (Barbell)" not in result.csv
+    # Skip is an explicit override the LLM surfaced in the requested map.
+    assert result.difficulty["Squat (Barbell)"] == 1
+    assert result.request_overrides == {"Squat (Barbell)": 1}
 
 
 def test_unparseable_difficulty_defaults_to_neutral(strong_service, storage, stub_llm):
@@ -91,12 +104,15 @@ def test_unparseable_difficulty_defaults_to_neutral(strong_service, storage, stu
     stub_llm.responses = [make_llm_response("this is not JSON at all")]
     result = strong_service.generate("jnt_2")
     assert result.success, result.errors
-    assert set(result.difficulty.values()) == {3}
+    assert set(result.difficulty.values()) == {4}
 
 
 def test_request_overrides_win_over_the_notes(strong_service, storage, stub_llm):
     _note_a_session(storage)
-    stub_llm.responses = [scores({"Squat (Barbell)": 5})]
+    stub_llm.responses = [scores(
+        {"Squat (Barbell)": 1},
+        requested={"Squat (Barbell)": 1},
+    )]
     result = strong_service.generate("jnt_2", "skip squats")
     assert result.success, result.errors
     assert result.difficulty["Squat (Barbell)"] == 1

@@ -1,16 +1,15 @@
 """J&T 2.0: the deterministic programme engine and the LLM difficulty modifier.
 
-The LLM reads recent notes and returns a 1-5 difficulty score per movement
-(`difficulty`). Python then builds the whole workout from the coded ruleset
-(`engine`), rounded to loadable weights, and the generator service renders and
-uploads it as a Strong CSV.
+The LLM reads recent notes and the athlete's explicit request and returns a
+1-5 difficulty score per movement (`difficulty`). Python then builds the whole
+workout from the coded ruleset (`engine`), rounded to loadable weights, and the
+generator service renders and uploads it as a Strong CSV.
 """
 
 from __future__ import annotations
 
 from . import rules
-from .difficulty import score_difficulty
-from .intents import IntentResult, parse_request
+from .difficulty import DifficultyResult, score_difficulty
 from .summary import parse_session_position, summarise_cycle
 from .engine import (
     DIFFICULTY_MULTIPLIER,
@@ -28,9 +27,8 @@ from .engine import (
 
 __all__ = [
     "rules",
+    "DifficultyResult",
     "score_difficulty",
-    "IntentResult",
-    "parse_request",
     "parse_session_position",
     "summarise_cycle",
     "DIFFICULTY_MULTIPLIER",

@@ -14,7 +14,6 @@ from personal_trainer.jnt import (
     DIFFICULTY_MULTIPLIER,
     active_lifts,
     estimate_mrs_weight,
-    parse_request,
     prescribe,
     render_csv,
     rm_attempt_weight,
@@ -116,12 +115,12 @@ def test_t3_continues_at_10rm_through_the_second_block():
 
 
 def test_difficulty_multiplier_matches_the_documented_scale():
-    assert DIFFICULTY_MULTIPLIER == {2: 0.975, 3: 1.0, 4: 1.025, 5: 1.05}
+    assert DIFFICULTY_MULTIPLIER == {2: 0.50, 3: 0.90, 4: 1.00, 5: 1.05}
 
 
-def test_score_4_pushes_the_working_weight_by_2_5_percent():
+def test_score_5_pushes_the_working_weight_harder():
     neutral = build(2, equipment=load_equipment(EQUIPMENT_PATH))
-    pushed = build(2, difficulty={"Bench Press (Barbell)": 4}, equipment=load_equipment(EQUIPMENT_PATH))
+    pushed = build(2, difficulty={"Bench Press (Barbell)": 5}, equipment=load_equipment(EQUIPMENT_PATH))
     plain = rows_for(neutral, "Bench Press (Barbell)")[3].weight
     harder = rows_for(pushed, "Bench Press (Barbell)")[3].weight
     assert harder > plain
@@ -134,12 +133,23 @@ def test_score_1_drops_the_exercise_completely():
     assert workout.difficulty["Squat (Barbell)"] == 1
 
 
-def test_score_2_backs_the_weight_off():
+def test_score_2_much_lighter_halves_the_weight():
     neutral = build(3, equipment=load_equipment(EQUIPMENT_PATH))
     easier = build(3, difficulty={"Romanian Deadlift (Barbell)": 2}, equipment=load_equipment(EQUIPMENT_PATH))
     plain = rows_for(neutral, "Romanian Deadlift (Barbell)")[1].weight
     lighter = rows_for(easier, "Romanian Deadlift (Barbell)")[1].weight
+    # ~50% lighter then rounded UP to loadable.
+    assert lighter == pytest.approx(max(plain * 0.50, 0.01), abs=2.5)
+
+
+def test_score_3_lighter_backs_off_ten_percent():
+    neutral = build(3, equipment=load_equipment(EQUIPMENT_PATH))
+    easier = build(3, difficulty={"Romanian Deadlift (Barbell)": 3}, equipment=load_equipment(EQUIPMENT_PATH))
+    plain = rows_for(neutral, "Romanian Deadlift (Barbell)")[1].weight
+    lighter = rows_for(easier, "Romanian Deadlift (Barbell)")[1].weight
+    # ~10% lighter then rounded UP to loadable.
     assert lighter < plain
+    assert lighter >= plain * 0.90 - 2.5
 
 
 # --------------------------------------------------------------- accessories
@@ -221,44 +231,146 @@ def test_render_csv_uses_the_template_column_order(strong_service):
 
 # --------------------------------------------------------------- requests
 
+# The LLM now figures out explicit intent; these stub its response to test how
+# generation consumes scores/requested/unmatched (see test_strong_generation.py
+# for the end-to-end path through the LLM).
+import json
+
+from personal_trainer.integrations.llm import StubLLMClient
+from personal_trainer.jnt import score_difficulty
 
 DAY_1 = [lift.name for lift in active_lifts(1, 1)]
 DAY_2 = [lift.name for lift in active_lifts(1, 2)]
 
 
+def _llm(scores: dict, requested: dict | None = None, unmatched: list | None = None) -> StubLLMClient:
+    payload = {"scores": scores}
+    if requested is not None:
+        payload["requested"] = requested
+    if unmatched is not None:
+        payload["unmatched"] = unmatched
+    return StubLLMClient([__import__("personal_trainer.integrations.llm", fromlist=["LLMResponse"]).LLMResponse(content=json.dumps(payload))])
+
+
 def test_request_directives_map_onto_the_difficulty_scale():
     exercises = list(dict.fromkeys(DAY_1 + DAY_2))
-    result = parse_request("go easy on squats, push bench", exercises)
-    assert result.overrides == {
-        "Squat (Barbell)": 2,
-        "Bench Press (Barbell)": 4,
-    }
+    # The LLM returns final scores plus the explicit overrides and unmatched.
+    llm = _llm(
+        scores={"Squat (Barbell)": 3, "Bench Press (Barbell)": 5},
+        requested={"Squat (Barbell)": 3, "Bench Press (Barbell)": 5},
+    )
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=exercises, history_text="notes", user_request="go easy on squats, push bench",
+    )
+    assert plan.scores["Squat (Barbell)"] == 3
+    assert plan.scores["Bench Press (Barbell)"] == 5
+    assert plan.requested == {"Squat (Barbell)": 3, "Bench Press (Barbell)": 5}
 
 
 def test_request_skip_removes_a_movement():
-    result = parse_request("skip deadlifts", DAY_1)
-    assert result.overrides == {"Romanian Deadlift (Barbell)": 1}
+    llm = _llm(
+        scores={"Romanian Deadlift (Barbell)": 1},
+        requested={"Romanian Deadlift (Barbell)": 1},
+    )
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=DAY_1, history_text="notes", user_request="skip deadlifts",
+    )
+    assert plan.scores["Romanian Deadlift (Barbell)"] == 1
+    assert plan.requested == {"Romanian Deadlift (Barbell)": 1}
 
 
 def test_request_light_day_applies_to_every_programmed_lift():
-    result = parse_request("light day please", DAY_1)
-    assert result.overrides == {name: 2 for name in DAY_1}
+    scores = {name: 3 for name in DAY_1}
+    requested = dict(scores)
+    llm = _llm(scores=scores, requested=requested)
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=DAY_1, history_text="notes", user_request="light day please",
+    )
+    assert plan.scores == scores
+    assert plan.requested == requested
+
+
+def test_request_much_lighter_applies_to_every_programmed_lift():
+    scores = {name: 2 for name in DAY_1}
+    requested = dict(scores)
+    llm = _llm(scores=scores, requested=requested)
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=DAY_1, history_text="notes", user_request="go much lighter",
+    )
+    assert plan.scores == scores
+    assert plan.requested == requested
+
+
+def test_request_hard_day_pushes_every_programmed_lift():
+    scores = {name: 5 for name in DAY_1}
+    requested = dict(scores)
+    llm = _llm(scores=scores, requested=requested)
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=DAY_1, history_text="notes", user_request="hard day",
+    )
+    assert plan.scores == scores
+    assert plan.requested == requested
 
 
 def test_request_never_takes_a_load_or_set_count():
-    result = parse_request("make squats 102.5kg for 5 sets", DAY_1)
-    assert result.overrides == {}
+    # A load/set-count instruction is not a difficulty change: LLM returns neutral.
+    scores = {name: 4 for name in DAY_1}
+    llm = _llm(scores=scores)
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=DAY_1, history_text="notes", user_request="make squats 102.5kg for 5 sets",
+    )
+    assert plan.requested == {}
+    assert all(v == 4 for v in plan.scores.values())
 
 
 def test_request_only_affects_lifts_programmed_that_day():
-    result = parse_request("skip deadlifts and push close grip bench", DAY_2)
-    assert result.unmatched == ["deadlifts"]
-    assert result.overrides == {"Bench Press - Close Grip (Barbell)": 4}
+    llm = _llm(
+        scores={"Bench Press - Close Grip (Barbell)": 5},
+        requested={"Bench Press - Close Grip (Barbell)": 5},
+        unmatched=["deadlifts"],
+    )
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=2,
+        exercises=DAY_2, history_text="notes", user_request="skip deadlifts and push close grip bench",
+    )
+    assert plan.unmatched == ["deadlifts"]
+    assert plan.requested == {"Bench Press - Close Grip (Barbell)": 5}
 
 
 def test_request_can_override_an_llm_score_in_a_workout():
     neutral = build(1)
     pushed = build(1, difficulty={"Squat (Barbell)": 5})
-    requested = build(1, difficulty=parse_request("skip squats", DAY_1).overrides)
+    requested = build(1, difficulty={"Squat (Barbell)": 1})
     assert rows_for(pushed, "Squat (Barbell)")[3].weight > rows_for(neutral, "Squat (Barbell)")[3].weight
     assert rows_for(requested, "Squat (Barbell)") == []
+
+
+def test_unsure_defaults_to_neutral():
+    # A request with no clear difficulty signal, and no note signal -> 4.
+    exercises = DAY_1
+    llm = _llm(scores={name: 4 for name in exercises})
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=exercises, history_text="felt fine", user_request="what should I do",
+    )
+    assert plan.requested == {}
+    assert all(v == 4 for v in plan.scores.values())
+
+
+def test_notes_can_deduce_a_back_off_to_three():
+    # Notes suggest tiredness -> score 3, not an explicit request.
+    exercises = DAY_1
+    scores = {name: 3 for name in exercises}
+    llm = _llm(scores=scores)
+    plan = score_difficulty(
+        llm, programme_name="J&T 2.0", week=1, day=1,
+        exercises=exercises, history_text="very tired, legs heavy", user_request="",
+    )
+    assert plan.requested == {}
+    assert all(v == 3 for v in plan.scores.values())

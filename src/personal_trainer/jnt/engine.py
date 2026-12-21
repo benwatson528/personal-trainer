@@ -32,13 +32,13 @@ from .rules import Lift, table_week
 # One point of the 1-5 scale is 2.5% of load; 3 is "exactly as programmed".
 # Score 1 is handled separately (the exercise is dropped).
 DIFFICULTY_MULTIPLIER: dict[int, float] = {
-    2: 0.975,
-    3: 1.0,
-    4: 1.025,
+    2: 0.50,
+    3: 0.90,
+    4: 1.00,
     5: 1.05,
 }
 SKIP_SCORE = 1
-NEUTRAL_SCORE = 3
+NEUTRAL_SCORE = 4
 
 _COLUMNS = (
     "Date",
@@ -233,11 +233,11 @@ def _t1_rows(
     for fraction in rules.T1_WARMUP_FRACTIONS[: rules.WARMUP_SETS["T1"]]:
         rows.append(
             SetRow(lift.name, "W", _round(equipment, lift.name, work * fraction, adjustments),
-                   None, rules.WARMUP_REST, "Warmup")
+                   None, rules.WARMUP_REST, f"T1 Warmup")
         )
     rows.append(
         SetRow(lift.name, "1", _round(equipment, lift.name, work, adjustments),
-               week_table.reps, rules.TIER_REST["T1"], "RM set")
+               week_table.reps, rules.TIER_REST["T1"], f"T1 RM set")
     )
     if week_table.drop_sets:
         base = work if week_table.drop_of_rm else tm
@@ -251,7 +251,7 @@ def _t1_rows(
                     _round(equipment, lift.name, drop, adjustments),
                     week_table.drop_reps,
                     rules.TIER_REST["T1"],
-                    "Drop set — optional AMRAP" if last else "Drop set",
+                    "T1 Drop set — optional AMRAP" if last else "T1 Drop set",
                 )
             )
     return rows
@@ -270,13 +270,13 @@ def _t2a_rows(
             _round(equipment, lift.name, target * rules.T2A_WARMUP_FRACTION, adjustments),
             None,
             rules.WARMUP_REST,
-            "Warmup",
+            f"{lift.tier} Warmup",
         )
     ]
     for index in range(1, week_table.sets + 1):
         rows.append(
             SetRow(lift.name, str(index), weight, week_table.reps,
-                   rules.TIER_REST["T2a"], "T2a working set")
+                   rules.TIER_REST["T2a"], f"{lift.tier} working set")
         )
     return rows
 

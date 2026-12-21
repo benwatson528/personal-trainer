@@ -26,7 +26,14 @@ logger = logging.getLogger("personal_trainer.strong.generation")
 from ..config import Settings
 from ..equipment import load_equipment_from_storage
 from ..integrations.llm import LLMClient
-from ..jnt import active_lifts, next_session, parse_request, prescribe, render_csv, score_difficulty
+from ..jnt import (
+    NEUTRAL_SCORE,
+    active_lifts,
+    next_session,
+    prescribe,
+    render_csv,
+    score_difficulty,
+)
 from ..jnt.rules import DEFAULT_TRAINING_MAXES
 from ..programmes.manager import ProgrammeManager
 from ..sessions import SessionSummaries
@@ -112,18 +119,16 @@ class StrongGenerationService:
         history_records = self._sessions.records(limit)
 
         exercise_names = [lift.name for lift in lifts]
-        intents = parse_request(user_request, exercise_names)
-        difficulty = score_difficulty(
+        plan = score_difficulty(
             self._llm,
             programme_name=programme.name,
             week=week,
             day=day,
             exercises=exercise_names,
             history_text=self._sessions.render(limit),
+            user_request=user_request,
         )
-        # An explicit request wins over an inference from the notes: "skip
-        # squats" is not something the model should be free to overrule.
-        difficulty.update(intents.overrides)
+        difficulty = plan.scores
 
         try:
             workout = prescribe(
@@ -153,8 +158,8 @@ class StrongGenerationService:
                 success=False, errors=errors, label=workout.label,
                 week=week, day=day, difficulty=workout.difficulty,
                 skipped=workout.skipped,
-                request_overrides=intents.overrides,
-                unmatched_requests=intents.unmatched,
+                request_overrides=plan.requested,
+                unmatched_requests=plan.unmatched,
                 adjustments=workout.adjustments,
                 message="Generation produced an invalid Strong CSV; no file was saved.",
             )
@@ -171,10 +176,10 @@ class StrongGenerationService:
             day=day,
             difficulty=workout.difficulty,
             skipped=workout.skipped,
-            request_overrides=intents.overrides,
-            unmatched_requests=intents.unmatched,
+            request_overrides=plan.requested,
+            unmatched_requests=plan.unmatched,
             adjustments=workout.adjustments,
-            message=self._summary_message(workout, intents),
+            message=self._summary_message(workout, plan),
         )
 
     def save(self, programme_id: str, csv_content: str, label: str, date: str) -> str:
@@ -220,13 +225,13 @@ class StrongGenerationService:
 
     # ----------------------------------------------------------------- private
 
-    def _summary_message(self, workout, intents) -> str:
+    def _summary_message(self, workout, plan) -> str:
         bits = []
-        overridden = intents.overrides
+        overridden = plan.requested
         pushed = [
             f"{name} {score}"
             for name, score in workout.difficulty.items()
-            if score != 3 and name not in overridden
+            if score != NEUTRAL_SCORE and name not in overridden
         ]
         if pushed:
             bits.append("difficulty: " + ", ".join(pushed))
@@ -234,8 +239,8 @@ class StrongGenerationService:
             bits.append("you asked: " + ", ".join(
                 f"{name} {score}" for name, score in overridden.items()
             ))
-        if intents.unmatched:
-            bits.append("not programmed today: " + ", ".join(intents.unmatched))
+        if plan.unmatched:
+            bits.append("not programmed today: " + ", ".join(plan.unmatched))
         if workout.skipped:
             bits.append("skipped: " + ", ".join(workout.skipped))
         if workout.adjustments:
