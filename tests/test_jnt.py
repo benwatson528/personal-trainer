@@ -156,7 +156,8 @@ def test_accessory_weight_is_estimated_from_history():
 def test_accessory_with_no_history_falls_back_to_the_smallest_dumbbell(equipment):
     workout = build(1, equipment=equipment)
     curls = rows_for(workout, "Hammer Curl (Dumbbell)")
-    assert curls[0].weight == min(equipment.dumbbells)
+    # Smallest dumbbell pair = 2 * min(dumbbells) combined weight.
+    assert curls[0].weight == 2 * min(equipment.dumbbells)
 
 
 def test_accessory_uses_the_most_recent_matching_reps_without_rescaling():
@@ -175,9 +176,10 @@ def test_barbell_weights_round_to_loadable_plates(equipment):
 
 
 def test_dumbbell_weights_snap_to_an_owned_dumbbell(equipment):
-    # Rounds UP to the nearest owned dumbbell at or above target.
-    assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 23.0) == pytest.approx(25.0)
-    assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 24.0) == pytest.approx(25.0)
+    # Target is combined weight of both dumbbells. Round UP to nearest
+    # buildable pair (per-side target / 2, then double back).
+    assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 23.0) == pytest.approx(30.0)
+    assert round_to_loadable(equipment, "Hammer Curl (Dumbbell)", 24.0) == pytest.approx(30.0)
 
 
 def test_every_generated_weight_is_loadable(equipment):
@@ -187,7 +189,8 @@ def test_every_generated_weight_is_loadable(equipment):
     for row in workout.rows:
         kind = implement_of(row.exercise)
         if kind == "Dumbbell":
-            assert row.weight in equipment.dumbbells, row
+            # Recorded weight is combined (both dumbbells); per-side must be owned.
+            assert row.weight / 2.0 in equipment.dumbbells, row
         # Barbell work must be an exact multiple the plate set can build; the
         # rounder only returns loadable values, so re-rounding is a no-op.
         if kind == "Barbell":

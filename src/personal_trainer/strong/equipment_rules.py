@@ -203,10 +203,13 @@ def round_to_loadable(
     target = max(0.0, float(target))
     kind = implement_of(exercise_name)
     if kind == "Dumbbell":
-        # Round up: smallest owned dumbbell at or above target.
+        # Target is the combined weight of both dumbbells (e.g. 15kg recorded
+        # means two 7.5kg dumbbells). Round UP to the nearest buildable pair.
         if equipment.dumbbells:
-            candidates = [d for d in equipment.dumbbells if d >= target - 1e-9]
-            result = min(candidates) if candidates else _round_up(target, 0.5)
+            per_side_target = target / 2.0
+            candidates = [d for d in equipment.dumbbells if d >= per_side_target - 1e-9]
+            per_side = min(candidates) if candidates else None
+            result = per_side * 2.0 if per_side is not None else _round_up(target, 0.5)
         else:
             result = _round_up(target, 0.5)
     elif kind == "Barbell":
@@ -300,16 +303,21 @@ def validate_equipment(
         if kind == "Dumbbell":
             if not equipment.dumbbells:
                 continue
-            if not any(abs(weight - d) < 1e-6 for d in equipment.dumbbells):
+            # Recorded weight is combined (both dumbbells). Check per-side.
+            per_side = weight / 2.0
+            if not any(abs(per_side - d) < 1e-6 for d in equipment.dumbbells):
                 checked.add(key)
-                nearest = _nearest_dumbbell(equipment, weight)
+                # Smallest owned dumbbell at or above per-side target.
+                candidates = [d for d in equipment.dumbbells if d >= per_side - 1e-9]
+                nearest_per_side = min(candidates) if candidates else None
+                nearest = nearest_per_side * 2.0 if nearest_per_side is not None else None
                 suggestion = (
                     f" Use {nearest:g}kg instead." if nearest is not None else ""
                 )
                 have = ", ".join(f"{d:g}" for d in equipment.dumbbells)
                 errors.append(
-                    f"{exercise}: {weight:g}kg is not a dumbbell the user owns. "
-                    f"Available dumbbells: {have}.{suggestion}"
+                    f"{exercise}: {weight:g}kg is not a loadable dumbbell pair "
+                    f"from what the user owns. Available dumbbells: {have}.{suggestion}"
                 )
         elif kind == "Barbell":
             if bar_weight is None:

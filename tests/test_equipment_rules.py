@@ -80,12 +80,13 @@ def test_unowned_dumbbell_is_rejected_with_a_suggestion(kit):
     errors = validate_equipment(_csv(_row("Hammer Curl (Dumbbell)", "1", "23")), kit)
     assert len(errors) == 1
     assert "23" in errors[0]
-    assert "22.5kg" in errors[0], "must suggest a weight the user owns"
+    # 23kg combined = 11.5 per side; nearest owned dumbbell is 12.5 -> 25kg pair.
+    assert "25kg" in errors[0], "must suggest a weight the user owns"
     assert "40" in errors[0], "must list what is available"
 
 
 def test_owned_dumbbell_is_accepted(kit):
-    assert validate_equipment(_csv(_row("Hammer Curl (Dumbbell)", "1", "22.5")), kit) == []
+    assert validate_equipment(_csv(_row("Hammer Curl (Dumbbell)", "1", "35")), kit) == []
 
 
 def test_one_error_per_exercise_not_per_set(kit):
@@ -187,8 +188,8 @@ def test_real_inventory_loads_itself():
 
     equipment = load_equipment(DATA_DIR / "config" / "equipment.yaml")
     assert not equipment.is_empty
-    # Every dumbbell the model could pick must be in the file.
-    for weight in (40, 22.5, 10):
+    # Every dumbbell the model could pick must be in the file (combined weight).
+    for weight in (40, 45, 10):
         assert validate_equipment(
             _csv(_row("Hammer Curl (Dumbbell)", "1", str(weight))), equipment) == []
 
