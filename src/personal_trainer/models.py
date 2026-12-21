@@ -92,6 +92,11 @@ class Programme(BaseModel):
     # Folder holding one fill-in template per session day (e.g.
     # "programmes/J&T 2.0/templates/day_1.md"). Optional.
     templates_folder: str | None = None
+    # Working Training Maxes, keyed by lift (e.g. {squat: 130, bench_press: 106}).
+    # These are the athlete's own numbers and change as they progress, so they
+    # live in config rather than code. The generator falls back to the ruleset's
+    # documented defaults when a key is absent.
+    training_maxes: dict[str, float] = Field(default_factory=dict)
     # Adaptation policy: what kinds of adaptations the agent may propose
     # for this programme. No fixed percentage limits — the agent determines
     # appropriate magnitudes based on history and context.

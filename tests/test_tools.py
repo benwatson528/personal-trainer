@@ -6,7 +6,6 @@ import pytest
 
 from personal_trainer.integrations.llm import ToolCall
 from personal_trainer.pt.tools import ToolExecutor
-from personal_trainer.validation.actions import ActionValidationError
 
 from conftest import SESSION_DATE, make_llm_response
 
@@ -48,38 +47,6 @@ def test_read_reference_jt(executor):
     assert "Responses to" not in result["reference"]
 
 
-def test_adapt_workout_enforces_policy(executor):
-    prescription = {"exercises": [{"name": "Squat (Barbell)", "sets": 3, "reps": 5, "weight": 100}]}
-    # Within policy: load adjustment is allowed (no fixed percentage limit)
-    ok = executor.execute("adapt_workout", {
-        "programme_id": "jnt_2",
-        "prescription": prescription,
-        "adaptations": [{"type": "load", "percent": 5}],
-        "reason": "felt strong",
-    })
-    assert ok["ok"]
-    # Larger load changes are now allowed (no fixed percentage limit)
-    large = executor.execute("adapt_workout", {
-        "programme_id": "jnt_2",
-        "prescription": prescription,
-        "adaptations": [{"type": "load", "percent": 25}],
-        "reason": "felt very strong",
-    })
-    assert large["ok"], "Large load changes are now allowed without fixed limits"
-
-
-def test_adapt_workout_rejects_unknown_type(executor):
-    prescription = {"exercises": [{"name": "Squat (Barbell)", "sets": 3, "reps": 5, "weight": 100}]}
-    result = executor.execute("adapt_workout", {
-        "programme_id": "jnt_2",
-        "prescription": prescription,
-        "adaptations": [{"type": "magic", "percent": 1}],
-        "reason": "because",
-    })
-    assert not result["ok"]
-    assert "Unknown adaptation type" in result["error"]
-
-
 def test_validate_strong_csv_tool(executor):
     from test_strong_generation import VALID_CSV
 
@@ -88,6 +55,21 @@ def test_validate_strong_csv_tool(executor):
     bad = executor.execute("validate_strong_csv", {"csv": "not,a,csv\n1,2,3\n"})
     assert not bad["ok"]
     assert bad["errors"]
+
+
+def test_validate_strong_csv_tool_rejects_an_unloadable_weight(executor):
+    from conftest import SESSION_TIMESTAMP
+    from test_strong_generation import HEADER
+
+    csv_text = (
+        HEADER
+        + "\n"
+        + f"{SESSION_TIMESTAMP},,J&T 2.0 - Week 1 Day 1,1,,Hammer Curl (Dumbbell),"
+        "1,23,20,,,,60,,MRS working set\n"
+    )
+    result = executor.execute("validate_strong_csv", {"csv": csv_text})
+    assert not result["ok"]
+    assert any("dumbbell" in error for error in result["errors"])
 
 
 def test_save_strong_workout_sets_pending(executor, storage):
@@ -106,7 +88,7 @@ def test_save_strong_workout_sets_pending(executor, storage):
     assert state["programmes"]["jnt_2"]["pending_workout"]["label"] == "J&T 2.0 - 1"
 
 
-def test_recommend_session_saves_generated_workout(executor, stub_llm, storage):
+def test_recommend_session_saves_generated_workout(executor, storage):
     """A lifting recommendation must write the CSV to disk, not just build it.
 
     Regression: generation succeeded but nothing was saved, so the assistant
@@ -114,15 +96,6 @@ def test_recommend_session_saves_generated_workout(executor, stub_llm, storage):
     """
     from datetime import datetime
 
-    from test_strong_generation import (
-        VALID_CSV, prescription_response, validation_response,
-    )
-
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
     result = executor.execute("recommend_session", {
         "user_request": "what next?", "recommended_modality": "lifting",
     })
@@ -140,58 +113,53 @@ def test_recommend_session_saves_generated_workout(executor, stub_llm, storage):
     assert state["programmes"]["jnt_2"]["pending_workout"] is not None
 
 
-def test_recommend_session_surfaces_why_it_deviated_from_the_programme(
-    executor, stub_llm,
+def test_recommend_session_surfaces_the_difficulty_it_applied(
+    executor, stub_llm, storage
 ):
-    """The prescription's reasoning and adaptations must reach the assistant.
+    """The per-exercise difficulty the LLM chose must reach the assistant.
 
-    Regression: they were generated on every workout and then silently
-    discarded by the persist step, so the agent could never explain what it
-    changed or why — while its persona promised to do exactly that.
+    The persona promises to explain what it pushed or backed off and why; the
+    scores are computed inside the generator, so they have to be surfaced.
     """
-    from test_strong_generation import VALID_CSV, validation_response
+    from personal_trainer.sessions import SessionSummaries
 
-    prescription = {
-        "label": "J&T 2.0 - 1",
-        "exercises": [{"name": "Squat (Barbell)", "sets": 2, "reps": 10, "weight": 97.5}],
-        "adaptations": [
-            {"exercise": "Squat (Barbell)", "change": "97.5kg x10, not 110.5kg",
-             "reason": "110.5kg is not loadable on the owned plates"},
-        ],
-        "reasoning": "Week 1 day 1 at 75% of TM, rounded to a loadable weight.",
-    }
+    SessionSummaries(storage, "sessions").save(
+        "2026-06-23", "J&T 2.0 - 4", "Squat (Barbell): ['97.5x10']\n"
+    )
     stub_llm.responses = [
-        make_llm_response(json.dumps(prescription)),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
+        make_llm_response(json.dumps({"scores": {"Squat (Barbell)": 4}})),
     ]
     result = executor.execute("recommend_session", {
         "user_request": "what next?", "recommended_modality": "lifting",
     })
     gen = result["strong_generation"]
     assert gen["ok"], gen
-    assert gen["adaptations"], "adaptations were generated but never surfaced"
-    assert gen["adaptations"][0]["exercise"] == "Squat (Barbell)"
-    assert "rounded to a loadable weight" in gen["reasoning"]
+    assert gen["difficulty"]["Squat (Barbell)"] == 4
+    assert gen["label"] == "J&T 2.0 - Week 1 Day 1"
+    assert (gen["week"], gen["day"]) == (1, 1)
+
+
+def test_recommend_session_surfaces_request_overrides(executor):
+    """An explicit 'skip X' must reach the assistant as a request, not a guess."""
+    result = executor.execute("recommend_session", {
+        "user_request": "skip squats", "recommended_modality": "lifting",
+    })
+    gen = result["strong_generation"]
+    assert gen["ok"], gen
+    assert gen["request_overrides"] == {"Squat (Barbell)": 1}
+    assert gen["difficulty"]["Squat (Barbell)"] == 1
+    assert "Squat (Barbell)" in gen["skipped"]
 
 
 def test_recommend_session_reports_save_failure_without_claiming_saved(
-    executor, stub_llm, storage, monkeypatch
+    executor, monkeypatch
 ):
     """If the write fails, the result must not claim a file exists."""
-    from test_strong_generation import (
-        VALID_CSV, prescription_response, validation_response,
-    )
 
     def boom(*a, **kw):
         raise OSError("disk full")
 
     monkeypatch.setattr(executor._strong, "save", boom)
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
     result = executor.execute("recommend_session", {
         "user_request": "what next?", "recommended_modality": "lifting",
     })
@@ -340,7 +308,7 @@ def test_definitions_cover_spec_capabilities(executor):
     names = {d["function"]["name"] for d in executor.definitions}
     expected = {
         "read_state", "read_programme", "read_history",
-        "recommend_session", "adapt_workout", "generate_strong_workout",
+        "recommend_session", "generate_strong_workout",
         "validate_strong_csv", "save_strong_workout", "summarise_session",
         "update_state", "set_programme_position",
     }
@@ -354,7 +322,7 @@ SUMMARY = """Here it is:
 ```yaml
 workout: 'J&T 2.0 - 4'
 Squat (Barbell): ['60x5', '80x3', '97.5x10', '91x6', '91x6']
-Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10']
+Romanian Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10']
 ```
 """
 
@@ -380,7 +348,7 @@ def upload_csv(data_dir):
     produces the expected output.
     """
     rows = [UPLOAD_HEADER]
-    # J&T 2.0 - 4 on 2026-06-23: Squat (Barbell) and Deadlift (Barbell) sets
+    # J&T 2.0 - 4 on 2026-06-23: Squat (Barbell) and Romanian Deadlift (Barbell) sets
     # matching the SUMMARY constant expected output.
     workout_rows = [
         "2026-06-23 18:00:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Squat (Barbell),1,60,5,,,,,,",
@@ -388,9 +356,9 @@ def upload_csv(data_dir):
         "2026-06-23 18:10:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Squat (Barbell),3,97.5,10,,,,,,",
         "2026-06-23 18:15:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Squat (Barbell),4,91,6,,,,,,",
         "2026-06-23 18:20:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Squat (Barbell),5,91,6,,,,,,",
-        "2026-06-23 18:25:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Deadlift (Barbell),1,60,3,,,,,,",
-        "2026-06-23 18:30:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Deadlift (Barbell),2,92.5,10,,,,,,",
-        "2026-06-23 18:35:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Deadlift (Barbell),3,92.5,10,,,,,,",
+        "2026-06-23 18:25:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Romanian Deadlift (Barbell),1,60,3,,,,,,",
+        "2026-06-23 18:30:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Romanian Deadlift (Barbell),2,92.5,10,,,,,,",
+        "2026-06-23 18:35:00,Europe/London (+01:00),J&T 2.0 - 4,3000,,Romanian Deadlift (Barbell),3,92.5,10,,,,,,",
     ]
     # Add some rows for other dates to test bounded window
     for i in range(22):
@@ -418,7 +386,7 @@ def test_summarise_session_saves_a_sidecar(executor, stub_llm, storage, upload_c
     saved = storage.read(result["saved_path"])
     assert "date: 2026-06-23" in saved
     assert "Squat (Barbell): ['60x5', '80x3', '97.5x10', '91x6', '91x6']" in saved
-    assert "Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10']" in saved
+    assert "Romanian Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10']" in saved
 
 
 def test_summarise_session_includes_feedback_in_workout_notes(executor, stub_llm, storage, upload_csv):
@@ -582,26 +550,19 @@ def test_summarise_session_bounded_rows_sent_to_llm(executor, stub_llm, upload_c
     # The prompt should contain the extracted workout rows
     prompt = stub_llm.calls[0]["messages"][-1]["content"]
     assert "Squat (Barbell)" in prompt
-    assert "Deadlift (Barbell)" in prompt
+    assert "Romanian Deadlift (Barbell)" in prompt
 
 
 # --- recommend_session ----------------------------------------------------
 
 def test_recommend_sends_lifting_history(executor, stub_llm, storage):
-    """The lifting path gets its condensed session history for weight selection."""
+    """The lifting path gets its condensed session history for the difficulty score."""
     from personal_trainer.sessions import SessionSummaries
-    from test_strong_generation import (
-        VALID_CSV, prescription_response, validation_response,
-    )
 
     SessionSummaries(storage, "sessions").save(
         "2026-06-23", "J&T 2.0 - 4", "Squat (Barbell): ['100x5']\n"
     )
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
+    stub_llm.responses = [make_llm_response(json.dumps({"scores": {}}))]
     result = executor.execute("recommend_session", {"programme_id": "jnt_2"})
     history = result["recent_history_md"]
     assert history, "lifting must still get its history"
@@ -610,17 +571,8 @@ def test_recommend_sends_lifting_history(executor, stub_llm, storage):
     assert "cite actual recent sessions" in result["note"]
 
 
-def test_recommend_without_lifting_history_sends_none(executor, stub_llm):
+def test_recommend_without_lifting_history_sends_none(executor):
     """No lifting history yet: recent_history_md is None."""
-    from test_strong_generation import (
-        VALID_CSV, prescription_response, validation_response,
-    )
-
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
     result = executor.execute("recommend_session", {"programme_id": "jnt_2"})
     assert result["recent_history_md"] is None
     assert "not what you are planning" in result["note"]

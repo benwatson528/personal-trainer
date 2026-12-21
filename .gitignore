@@ -19,3 +19,6 @@ secrets/
 # Leading slash anchors this to the repo root so it does NOT match
 # tests/fixtures/data/.
 /data/
+
+# Local server log; never commit.
+uvicorn.log

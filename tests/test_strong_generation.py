@@ -1,11 +1,19 @@
-"""Strong generation + validation retry loop (spec sections 20, 22, 23)."""
+"""Strong generation service: deterministic Python build + LLM difficulty score.
+
+The generator itself is Python (see tests/test_jnt.py for the ruleset and engine
+unit tests). These tests cover the service orchestration: work out the next
+programme position, ask the LLM *only* for a per-exercise difficulty score, build
+and validate the Strong CSV, and save it. The LLM never writes the CSV.
+"""
+
+import json
 
 import pytest
 
-from personal_trainer.integrations.llm import LLMResponse, ToolCall
 from personal_trainer.strong.generation import StrongGenerationService
+from personal_trainer.strong.validation import validate_strong_csv
 
-from conftest import SESSION_DATE, SESSION_TIMESTAMP, make_llm_response
+from conftest import DATA_DIR, SESSION_DATE, SESSION_TIMESTAMP, make_llm_response
 
 HEADER = (
     "Date,Timezone,Workout,Workout Duration (s),Group,Exercise,Set,"
@@ -13,340 +21,144 @@ HEADER = (
     "Workout Notes,Exercise Notes"
 )
 
-# Generated workouts must carry the exact session timestamp, so fixtures are
-# built from the shared pinned value rather than hardcoded. See the
-# fixed_session_timestamp fixture in conftest.py, which pins the clock to this.
-SESSION_TS = SESSION_TIMESTAMP
+# A hand-built valid Strong CSV for the validate/save tools. Stamped with the
+# pinned session timestamp so save()'s date check passes.
+VALID_CSV = (
+    HEADER
+    + "\n"
+    + f"{SESSION_TIMESTAMP},,J&T 2.0 - Week 1 Day 1,1,,Squat (Barbell),1,97.5,10,,,,180,,RM set\n"
+)
+BROKEN_CSV = (
+    HEADER
+    + "\n"
+    + f"{SESSION_TIMESTAMP},,J&T 2.0 - Week 1 Day 1,1,,Squat (Barbell),1,97.5kg,10,,,,180,,RM set\n"
+)
 
 
-def _row(exercise, set_no, weight, reps, timestamp=None):
-    return (
-        f"{timestamp or SESSION_TS},Europe/London (+01:00) [device],J&T 2.0 - 1,1,,"
-        f"{exercise},{set_no},{weight},{reps},,,,,,"
-    )
+def scores(mapping: dict) -> object:
+    return make_llm_response(json.dumps({"scores": mapping}))
 
 
-VALID_CSV = "\n".join([
-    HEADER,
-    _row("Squat (Barbell)", "W", "60", "5"),
-    _row("Squat (Barbell)", "1", "100", "5"),
-    _row("Squat (Barbell)", "2", "100", "5"),
-    _row("Bench Press (Barbell)", "1", "80", "5"),
-]) + "\n"
+def _note_a_session(storage, body="Squat (Barbell): ['97.5x10']\n"):
+    from personal_trainer.sessions import SessionSummaries
 
-BROKEN_CSV = "\n".join([
-    HEADER,
-    _row("Squat (Barbell)", "1", "100kg", "5"),
-]) + "\n"
+    SessionSummaries(storage, "sessions").save("2026-06-23", "J&T 2.0 - 4", body)
 
 
-def prescription_response() -> LLMResponse:
-    # No per-exercise set count: this stub is paired with several different
-    # fixture CSVs, and a fixed count would contradict whichever one it is not
-    # written for. Omitting it makes the fidelity gate skip, which is its
-    # documented behaviour when the prescription states no set count. Tests that
-    # exercise the gate supply a prescription that matches their CSV.
-    return make_llm_response(
-        '{"label": "J&T 2.0 - 1", "exercises": [{"name": "Squat (Barbell)", "reps": 5, "weight": 100}], "adaptations": [], "reasoning": "next in cycle"}'
-    )
+# ------------------------------------------------------------------ generate
 
 
-def validation_response() -> LLMResponse:
-    return make_llm_response('{"errors": []}')
-
-
-@pytest.fixture(autouse=True)
-def fixed_session_timestamp(monkeypatch):
-    """Pin the session timestamp so generated rows match the fixtures.
-
-    `generate()` stamps rows with the wall clock at call time. Without this the
-    fixture CSV and the validator's expectation differ by however long the test
-    took to run, so every test would flake on the exact timestamp comparison.
-    """
-    from personal_trainer.strong import generation
-
-    monkeypatch.setattr(generation, "_session_timestamp", lambda: SESSION_TS)
-
-
-def test_generate_valid_csv_first_try(strong_service, stub_llm):
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    result = strong_service.generate("jnt_2", "I want to work out today")
-    assert result.success
-    assert result.csv is not None
-    assert result.csv.strip() == VALID_CSV.strip()
-    assert result.attempts == 1
-    assert result.errors == []
-
-
-def test_retry_on_validation_failure_then_succeed(strong_service, stub_llm):
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + BROKEN_CSV + "```"),  # attempt 1: invalid
-        make_llm_response("```csv\n" + VALID_CSV + "```"),   # attempt 2: fixed
-        validation_response(),
-    ]
-    result = strong_service.generate("jnt_2")
-    assert result.success
-    assert result.attempts == 2
-    # The retry prompt must contain the machine-generated validation errors.
-    retry_messages = stub_llm.calls[2]["messages"]
-    retry_content = retry_messages[-1]["content"]
-    assert "Errors" in retry_content
-    assert "Weight (kg)" in retry_content
-    # And it must show the model what it already produced, so it repairs rather
-    # than starting the session again.
-    assert "do not start again" in retry_content.lower()
-    assert BROKEN_CSV.strip() in retry_content
-    assert "leave every other row" in retry_content
-
-
-def test_a_dropped_sets_is_caught_and_repaired(strong_service, stub_llm):
-    """A well-formed CSV that silently lost three quarters of its volume.
-
-    Regression: a live Week 1 Day 1 prescribed 4 working sets of T2a deadlift
-    and emitted 1. The structural gate passed it (valid CSV), the equipment gate
-    passed it (loadable weight) and the LLM validator approved it. This gate
-    compares the CSV against the prescription it is a copy of.
-    """
-    dropped = "\n".join([
-        HEADER,
-        _row("Deadlift (Barbell)", "W", "60", "10"),
-        _row("Deadlift (Barbell)", "1", "92.5", "10"),
-    ]) + "\n"
-    fixed = "\n".join([
-        HEADER,
-        _row("Deadlift (Barbell)", "W", "60", "10"),
-        _row("Deadlift (Barbell)", "1", "92.5", "10"),
-        _row("Deadlift (Barbell)", "2", "92.5", "10"),
-        _row("Deadlift (Barbell)", "3", "92.5", "10"),
-        _row("Deadlift (Barbell)", "4", "92.5", "10"),
-    ]) + "\n"
-    prescription = make_llm_response(
-        '{"label": "J&T 2.0 - 1", "exercises": '
-        '[{"name": "Deadlift (Barbell)", "sets": 4, "reps": 10, "weight": 92.5}], '
-        '"adaptations": [], "reasoning": "T2a"}'
-    )
-    stub_llm.responses = [
-        prescription,
-        make_llm_response("```csv\n" + dropped + "```"),  # attempt 1: 1 set
-        make_llm_response("```csv\n" + fixed + "```"),    # attempt 2: 4 sets
-        validation_response(),
-    ]
+def test_generate_produces_a_valid_csv_without_history(strong_service, stub_llm):
+    """No notes means nothing for the LLM to read, so it is never called."""
     result = strong_service.generate("jnt_2")
     assert result.success, result.errors
-    assert result.attempts == 2
-    retry_content = stub_llm.calls[2]["messages"][-1]["content"]
-    assert "4 working sets but the CSV has 1" in retry_content
+    assert result.label == "J&T 2.0 - Week 1 Day 1"
+    assert (result.week, result.day) == (1, 1)
+    assert result.csv is not None
+    assert validate_strong_csv(result.csv, strong_service.schema("jnt_2")) == []
+    # Programmed verbatim: every movement scored 3.
+    assert set(result.difficulty.values()) == {3}
+    assert stub_llm.calls == []
 
 
-def test_past_timestamp_from_history_sample_is_rejected(strong_service, stub_llm):
-    """A workout stamped with a past timestamp must not be accepted.
-
-    Regression: the LLM used to copy the newest timestamp out of the history
-    sample, which stamped planned workouts weeks in the past.
-    """
-    stale = VALID_CSV.replace(SESSION_TS, "2026-09-01 16:39:41")
-    assert stale != VALID_CSV  # guard: the fixture timestamp must actually differ
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + stale + "```"),   # attempt 1: past date
-        make_llm_response("```csv\n" + VALID_CSV + "```"),  # attempt 2: current
-        validation_response(),
-    ]
+def test_difficulty_scores_come_from_the_notes(strong_service, storage, stub_llm):
+    _note_a_session(
+        storage,
+        "workout_notes: felt strong\nSquat (Barbell): ['60x5', '97.5x10']\n",
+    )
+    stub_llm.responses = [scores({"Squat (Barbell)": 5})]
     result = strong_service.generate("jnt_2")
-    assert result.success
-    assert result.attempts == 2
-    retry_content = stub_llm.calls[2]["messages"][-1]["content"]
-    assert "Date must be exactly" in retry_content
-    assert SESSION_TS in result.csv
+    assert result.success, result.errors
+    assert result.difficulty["Squat (Barbell)"] == 5
+    # The prompt the model saw carried the athlete's note.
+    prompt = stub_llm.calls[0]["messages"][-1]["content"]
+    assert "felt strong" in prompt
+    # And the top set was pushed harder than the unmodified 97.5kg.
+    assert "102.5" in result.csv
 
 
-def test_invented_time_of_day_is_rejected(strong_service, stub_llm):
-    """Right date but a made-up time must still fail.
-
-    Python supplies the timestamp precisely so the LLM cannot pick its own
-    time of day, which would otherwise differ row to row.
-    """
-    wrong_time = VALID_CSV.replace(SESSION_TS, SESSION_TS[:10] + " 03:17:00")
-    assert wrong_time != VALID_CSV
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + wrong_time + "```"),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
+def test_score_one_skips_the_movement(strong_service, storage, stub_llm):
+    _note_a_session(storage)
+    stub_llm.responses = [scores({"Squat (Barbell)": 1})]
     result = strong_service.generate("jnt_2")
-    assert result.success
-    assert result.attempts == 2
-    retry_content = stub_llm.calls[2]["messages"][-1]["content"]
-    assert "Date must be exactly" in retry_content
-    assert "03:17:00" in retry_content  # names the wrong value it rejected
+    assert result.success, result.errors
+    assert "Squat (Barbell)" in result.skipped
+    assert "Squat (Barbell)" not in result.csv
 
 
-def test_generation_prompt_states_the_session_timestamp(strong_service, stub_llm):
-    """The prompt must name the exact timestamp so the LLM doesn't infer it."""
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    strong_service.generate("jnt_2")
-    prompt = stub_llm.calls[1]["messages"][-1]["content"]
-    assert f"Session timestamp: {SESSION_TS}" in prompt
+def test_unparseable_difficulty_defaults_to_neutral(strong_service, storage, stub_llm):
+    _note_a_session(storage)
+    stub_llm.responses = [make_llm_response("this is not JSON at all")]
+    result = strong_service.generate("jnt_2")
+    assert result.success, result.errors
+    assert set(result.difficulty.values()) == {3}
 
 
-def test_gives_up_after_retry_limit(strong_service, stub_llm):
-    stub_llm.responses = [
-        prescription_response(),
-        *[make_llm_response("```csv\n" + BROKEN_CSV + "```") for _ in range(4)],
-        *[validation_response() for _ in range(4)],
-    ]
+def test_request_overrides_win_over_the_notes(strong_service, storage, stub_llm):
+    _note_a_session(storage)
+    stub_llm.responses = [scores({"Squat (Barbell)": 5})]
+    result = strong_service.generate("jnt_2", "skip squats")
+    assert result.success, result.errors
+    assert result.difficulty["Squat (Barbell)"] == 1
+    assert result.request_overrides == {"Squat (Barbell)": 1}
+    assert "Squat (Barbell)" in result.skipped
+    assert "you asked" in result.message
+
+
+def test_generated_csv_passes_the_equipment_gate(strong_service):
+    from personal_trainer.equipment import load_equipment
+    from personal_trainer.strong.equipment_rules import validate_equipment
+
+    equipment = load_equipment(DATA_DIR / "config" / "equipment.yaml")
+    result = strong_service.generate("jnt_2")
+    assert result.success, result.errors
+    assert validate_equipment(
+        result.csv, equipment, schema=strong_service.schema("jnt_2")
+    ) == []
+
+
+def test_generate_refuses_a_csv_the_equipment_gate_rejects(strong_service, monkeypatch):
+    monkeypatch.setattr(
+        "personal_trainer.strong.generation.validate_equipment",
+        lambda *args, **kwargs: ["Squat (Barbell): unloadable"],
+    )
     result = strong_service.generate("jnt_2")
     assert not result.success
-    assert result.attempts == 4  # initial + 3 retries
-    assert result.errors
-    assert "failed" in result.message.lower()
+    assert result.errors == ["Squat (Barbell): unloadable"]
 
 
-def test_no_retry_without_fenced_csv(strong_service, stub_llm):
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("here is your workout"),  # no fenced CSV
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
+def test_generate_dispatches_to_the_coded_ruleset(strong_service):
+    """Week 1 day 1 is a known shape: squat to a 10RM plus three drop sets."""
     result = strong_service.generate("jnt_2")
     assert result.success
-    assert result.attempts == 2
+    rows = [line for line in result.csv.splitlines() if "Squat (Barbell)" in line]
+    # 3 warmups + RM set + 3 drop sets.
+    assert len(rows) == 7
+    assert "97.5" in result.csv  # 130kg TM x 30 / (30 + 10)
 
 
-def test_save_only_valid_csv(strong_service, stub_llm, storage):
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    result = strong_service.generate("jnt_2")
-    assert result.success
-    path = strong_service.save("jnt_2", result.csv, "J&T 2.0 - 1", SESSION_DATE)
+# ------------------------------------------------------------------ saving
+
+
+def test_save_only_valid_csv(strong_service, storage):
+    path = strong_service.save("jnt_2", VALID_CSV, "J&T 2.0 - 1", SESSION_DATE)
     assert path == f"generated/strong/J_T_2_0_1_{SESSION_DATE}.csv"
     assert storage.exists(path)
 
 
-def test_save_rejects_invalid_csv(strong_service, stub_llm, storage):
+def test_save_rejects_invalid_csv(strong_service, storage):
     with pytest.raises(Exception):
         strong_service.save("jnt_2", BROKEN_CSV, "J&T 2.0 - 1", "2026-09-27")
     assert not storage.list_files("generated/strong")
 
 
-def test_save_rejects_a_date_that_disagrees_with_the_csv(strong_service, stub_llm, storage):
-    """Final output control: a file must not be filed under a different day than
-    the one its own rows record."""
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
+def test_save_rejects_a_date_that_disagrees_with_the_csv(strong_service):
     result = strong_service.generate("jnt_2")
     with pytest.raises(ValueError, match="must match"):
-        strong_service.save("jnt_2", result.csv, "J&T 2.0 - 1", "2026-01-01")
-    assert not storage.list_files("generated/strong")
+        strong_service.save("jnt_2", result.csv, "J&T 2.0 - Week 1 Day 1", "2026-01-01")
 
 
-def test_generate_fails_when_the_prescription_is_unparseable(strong_service, stub_llm):
-    """No training decision means nothing to serialise — never emit a CSV."""
-    stub_llm.responses = [make_llm_response("this is not JSON")]
-    result = strong_service.generate("jnt_2")
-    assert not result.success
-    assert any("no workout decision" in e for e in result.errors)
-    # It must not spend a second call asking the model to serialise a decision it
-    # never made.
-    assert len(stub_llm.calls) == 1
-
-
-def test_semantic_validator_unparseable_json_is_an_error(strong_service, stub_llm):
-    """A broken validator verdict is not approval — fail the attempt, not the gate."""
-    stub_llm.responses = [make_llm_response("I could not review this.")]
-    errors = strong_service._validate_workout_content(None, "", "", "", None)
-    assert errors
-
-
-# --- Stage 2 validation must be able to reach a stable verdict -------------
-#
-# Without an approval standard the validator had no fixed point: it rejected the
-# same 107.5kg squat as "too low" and then "too high" on consecutive attempts,
-# computed 50% of 185kg deadlift as 92.5kg and rejected its own answer, and
-# flagged warmup weights for being lighter than working weights. That exhausted
-# every retry and left the athlete with no workout at all.
-
-
-def test_validation_prompt_states_an_approval_standard(strong_service, stub_llm):
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    strong_service.generate("jnt_2")
-    prompt = stub_llm.calls[-1]["messages"][-1]["content"]
-
-    # Rounding, warmups and correct sets are explicitly not errors.
-    assert "Rounding" in prompt
-    assert "Never flag a rounding difference" in prompt
-    assert "warmup" in prompt.lower()
-    assert "lighter than a working set is correct by definition" in prompt
-    # And an empty result is an expected outcome, not a failure to fill in.
-    assert "Returning no errors is a valid" in prompt
-    assert "expected outcome" in prompt
-    # Plus a hard materiality threshold so it cannot nitpick.
-    assert "2.5kg" in prompt
-
-
-def test_reference_defines_the_rm_attempt_weight():
-    """The J&T reference must state what an RM attempt weighs.
-
-    It previously gave only a rep target ("10RM"), so the generator and the
-    validator each invented a conversion and disagreed: the generator wrote
-    110.5kg for a week 1 10RM while the validator insisted on ~97.5kg, then
-    rejected 97.5, 105, 107.5, 110.5 and 117.5 across attempts.
-    """
-    from pathlib import Path
-
-    reference = (
-        Path(__file__).resolve().parent
-        / "fixtures" / "data" / "programmes" / "J&T 2.0" / "reference.md"
-    ).read_text(encoding="utf-8")
-
-    # A formula, not just a rep target.
-    assert "RM attempt weight = TM x 30 / (30 + reps)" in reference
-    # The concrete number the validator kept asking for.
-    assert "97.5kg" in reference
-    # TM itself is defined.
-    assert '### What "TM" means' in reference
-    assert "estimated one-rep max" in reference
-    # And the TM-vs-RM ambiguity that let drop sets drift is called out.
-    assert "**% of TM**" in reference
-    assert "**% of RM**" in reference
-    # A 1RM is the TM itself; the inverted formula does not apply at one rep.
-    assert "for a 1RM (the max IS the TM)" in reference
-
-
-def test_validation_prompt_is_not_asked_to_optimise(strong_service, stub_llm):
-    """Guards against the old open-ended 'are the weights reasonable' framing."""
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    strong_service.generate("jnt_2")
-    prompt = stub_llm.calls[-1]["messages"][-1]["content"]
-    assert "catch real errors, not to optimise" in prompt
-
-
-# ------------------------------------------------------------------ day templates
+# ------------------------------------------------------------------ position
 
 
 def _jnt_state(**kwargs):
@@ -357,69 +169,90 @@ def _jnt_state(**kwargs):
     return TrainingState(programmes={"jnt_2": ProgrammeState(**defaults)})
 
 
-def test_day_from_state_prefers_pending_label(strong_service):
+def test_next_session_prefers_a_pending_workout(strong_service):
     from personal_trainer.models import WorkoutRef
+    from personal_trainer.jnt import next_session
 
     state = _jnt_state(
-        pending_workout=WorkoutRef(label="J&T 2.0 Block 1 Week 1 Day 3"),
-        latest_confirmed_workout=WorkoutRef(
-            programme_position={"week": 1, "session": "day_1"}
+        pending_workout=WorkoutRef(
+            label="J&T 2.0 - Week 1 Day 3",
+            programme_position={"week": 1, "session": "day_3"},
         ),
+        latest_confirmed_workout=WorkoutRef(programme_position={"week": 1, "session": "day_1"}),
     )
-    assert strong_service._day_from_state("jnt_2", state) == 3
+    assert next_session(state.programmes["jnt_2"]) == (1, 3)
 
 
-def test_day_from_state_next_after_confirmed(strong_service):
+def test_next_session_follows_the_last_confirmed(strong_service):
     from personal_trainer.models import WorkoutRef
+    from personal_trainer.jnt import next_session
 
     state = _jnt_state(
-        latest_confirmed_workout=WorkoutRef(
-            programme_position={"week": 2, "session": "day_3"}
-        )
+        latest_confirmed_workout=WorkoutRef(programme_position={"week": 2, "session": "day_3"})
     )
-    assert strong_service._day_from_state("jnt_2", state) == 4
+    assert next_session(state.programmes["jnt_2"]) == (2, 4)
 
-    # day 4 wraps back to day 1
+
+def test_next_session_wraps_day_4_into_the_next_week(strong_service):
+    from personal_trainer.models import WorkoutRef
+    from personal_trainer.jnt import next_session
+
     state = _jnt_state(
-        latest_confirmed_workout=WorkoutRef(
-            programme_position={"week": 2, "session": "day_4"}
-        )
+        latest_confirmed_workout=WorkoutRef(programme_position={"week": 2, "session": "day_4"})
     )
-    assert strong_service._day_from_state("jnt_2", state) == 1
+    assert next_session(state.programmes["jnt_2"]) == (3, 1)
 
 
-def test_day_from_state_new_cycle_is_day_one(strong_service):
-    state = _jnt_state()  # no pending, no confirmed
-    assert strong_service._day_from_state("jnt_2", state) == 1
+def test_next_session_new_programme_starts_at_week_1_day_1(strong_service):
+    from personal_trainer.jnt import next_session
+
+    assert next_session(_jnt_state().programmes["jnt_2"]) == (1, 1)
 
 
-def test_generation_attaches_the_expected_day_template(strong_service, storage, stub_llm):
-    """The day's template (day 1 for a fresh cycle) reaches the prescription prompt."""
-    assert storage.exists("programmes/J&T 2.0/templates/day_1.csv")
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    assert strong_service.generate("jnt_2", "I want to work out today").success
+# ------------------------------------------------------------ reference guards
 
-    prescription_prompt = stub_llm.calls[0]["messages"][-1]["content"]
-    assert "## Day template" in prescription_prompt
-    assert "J&T 2.0 - Week {x} Day 1" in prescription_prompt
 
-    generation_prompt = stub_llm.calls[1]["messages"][-1]["content"]
-    assert "## Day template" in generation_prompt
+def test_reference_defines_the_rm_attempt_weight():
+    """The J&T reference must state what an RM attempt weighs."""
+    from pathlib import Path
+
+    reference = (
+        Path(__file__).resolve().parent
+        / "fixtures" / "data" / "programmes" / "J&T 2.0" / "reference.md"
+    ).read_text(encoding="utf-8")
+
+    assert "RM attempt weight = TM x 30 / (30 + reps)" in reference
+    assert "97.5kg" in reference
+    assert '### What "TM" means' in reference
+    assert "estimated one-rep max" in reference
+    assert "**% of TM**" in reference
+    assert "**% of RM**" in reference
+    assert "for a 1RM (the max IS the TM)" in reference
+
+
+def test_day_plans_match_the_day_templates(storage):
+    """The engine's exercise names/order must equal the Strong day templates.
+
+    The templates are the source of truth for the exact Strong exercise names;
+    the coded ruleset is what actually generates them. Drift between the two
+    would silently produce workouts Strong cannot match to history.
+    """
+    import csv as _csv
+    from personal_trainer.jnt import rules
+
+    for day in range(1, 5):
+        text = storage.read(f"programmes/J&T 2.0/templates/day_{day}.csv")
+        rows = list(_csv.reader(text.splitlines()[1:]))
+        seen = []
+        for values in rows:
+            name = values[5]
+            if name not in seen:
+                seen.append(name)
+        assert seen == [lift.name for lift in rules.DAY_PLANS[day]], day
 
 
 def test_day_templates_are_compliant_fill_in_skeletons(storage):
-    """Templates are pure Strong-CSV skeletons: fixed exercises/sets, NO weights.
-
-    Guards the intent: the agent fills in weights/reps from the reference; the
-    template never bakes them in. Each file is literally CSV (header first,
-    no markdown), every row is 15 columns with blank Weight and Reps, the
-    Workout column is templated "J&T 2.0 - Week {x} Day N" (day fixed, week the
-    only variable), and warmup rows rest 60s.
-    """
+    """Templates are pure Strong-CSV skeletons: fixed exercises/sets, NO weights."""
     import csv as _csv
 
     for day in range(1, 5):
@@ -439,8 +272,7 @@ def test_day_templates_are_compliant_fill_in_skeletons(storage):
             if vals[6] == "W":
                 assert vals[12] == "60", f"day {day}: warmup rest is not 60s"
             exercises.append(vals[5])
-        # T1 (7 rows incl 3 warmups), T2a (5 rows incl 1 warmup), then 4 x 3-set MRS
-        assert exercises[0] == exercises[1] == exercises[2]  # 3 T1 warmups
-        assert "W" in [r[6] for r in rows[:7]]               # T1 warmups present
-        assert exercises[7] == exercises[8]                  # T2a warmup + first set
-        assert len({exercises[i] for i in range(12, 24)}) == 4  # four 3-set MRS runs
+        assert exercises[0] == exercises[1] == exercises[2]
+        assert "W" in [r[6] for r in rows[:7]]
+        assert exercises[7] == exercises[8]
+        assert len({exercises[i] for i in range(12, 24)}) == 4

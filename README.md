@@ -22,22 +22,22 @@ session (the pending session if there is one, otherwise the one after the last
 confirmed session, wrapping week to week). History is **never** used to infer
 position.
 
-**3. The PT plans and writes the workout.** For a lifting day it reads the
-relevant day template CSV, the most recent sessions in `sessions/*.yaml`, the
-relevant config (`programmes.yaml`, `equipment.yaml`) and `reference.md` again,
-then works out sets, reps, loads and adaptations — drawing on recent sessions
-and general training sense. This step is **conversational**: the PT may say
-"your last session shows you struggling on squats, so let's hold the load and
-focus on form". Once the athlete agrees, the PT generates a Strong-compliant CSV
-from the day template and writes it to Google Drive, ready to import into
-Strong.
+**3. The PT builds the workout deterministically.** For a lifting day, Python
+reads the programme's coded ruleset (the J&T 2.0 tables in
+`src/personal_trainer/jnt/`), the programme position, your Training Maxes
+(`programmes.yaml`) and your equipment inventory, and builds the exact sets,
+reps and loadable weights — no model arithmetic. The LLM's only job is to read
+your recent session notes and score how hard to push each exercise (back off,
+as programmed, or push harder). Python applies that score, then writes a
+Strong-compliant CSV to Google Drive, ready to import into Strong.
 
 **4. After training, the PT records the session.** The athlete imports the
 completed Strong CSV into Google Drive and talks to the PT. The PT asks how the
 session went and whether there is anything to note (some notes will already be
 in the CSV). It reads the completed CSV and condenses it into a session YAML in
 `sessions/`, including the athlete's own words as notes. Those session YAMLs are
-the lifting history the next plan reads.
+the lifting history the next plan reads — and the notes the difficulty step reads
+next time.
 
 Rowing follows the same lifecycle but is simpler: there is no template and no
 generated CSV, so steps 3 and 4 are advice and recording only.
@@ -48,24 +48,32 @@ workout it is about.
 
 ## Design rule
 
-**Python supplies context. The LLM makes the decision.**
+**Python owns the programme ruleset. The LLM only reads the athlete's notes.**
 
-The LLM determines the next session by reading the programme reference, the
-programme position, and recent history. No programme logic is encoded in
-Python: there is no table of what week 3 day 2 contains. Adding a programme
-means adding a reference document, not changing code.
+The programme is encoded in Python (`src/personal_trainer/jnt/rules.py`): which
+lift is in which tier on which day, the per-week RM and percentage tables,
+warmup structure and rest periods. The generator applies them and rounds every
+weight to loadable — there is no week-3-day-2 ambiguity for a model to resolve.
 
-History is used for exactly two things — advice, and setting specific weights.
-It is never used to infer where you are in the programme. Position lives in
-one place (`latest_confirmed_workout.programme_position`) and moves only when
-you confirm a session.
+The LLM does exactly one job in generation: it reads the athlete's recent session
+notes and returns a difficulty score per movement (1 skip, 2 back off, 3 as
+programmed, 4 push, 5 push harder). It does no arithmetic and never writes the
+CSV. That split exists because the model kept getting the arithmetic and the
+programme rules wrong, while it is good at judging "the notes say my shoulder
+was sore".
+
+History is used to set accessory loads (via an Epley estimate from what you
+actually lifted) and, through the notes, to set difficulty. It is never used to
+infer where you are in the programme. Position lives in one place
+(`latest_confirmed_workout.programme_position`) and moves only when you confirm
+a session.
 
 **The app export is never parsed in Python.** The training app is yours to
 change, and a parser written against its columns today breaks silently the day
 you switch. So rows leave the export verbatim as text, and the LLM reads them.
-Only one schema is derived in Python — the Strong CSV column list, which we must
-emit ourselves — and the same rule holds there: it comes from the day templates
-we ship, never from ad hoc parsing.
+Only two schemas are derived in Python — the Strong CSV column list, which we
+must emit ourselves (from the day templates we ship), and the session records we
+wrote ourselves. Neither comes from ad hoc parsing of the app export.
 
 ## Architecture
 
@@ -78,9 +86,10 @@ Open WebUI  ──►  FastAPI PT service  ──►  Google Drive (or local bac
                                            └── state (training_state.yaml)
 ```
 
-- **Python** locates files, manages state, enforces hard constraints, validates
-  LLM output, and controls all file writes. The **LLM** understands
-  Strong/Concept2 formats, programme semantics and history.
+- **Python** locates files, manages state, encodes the programme ruleset, rounds
+  every weight to what you can load, validates output and controls all file
+  writes. The **LLM** reads your notes to score how hard to push, understands
+  Strong/Concept2 formats, and handles programme semantics in conversation.
 - No universal workout schema: Strong and Concept2 stay in their native
   formats. For Strong, the day templates are the format reference for generated
   files, and the condensed session records are the history.
@@ -192,24 +201,23 @@ Environment overrides: `PT_CONFIG`, `PT_PROGRAMMES_CONFIG`,
 `PT_EQUIPMENT_CONFIG`.
 
 `config/equipment.yaml` is the one to get right. It is not advisory — Python
-validates every generated weight against it, and a missing or malformed file
-means **no equipment enforcement at all**, so unloadable weights reach Strong
-silently. See [Equipment enforcement](#equipment-enforcement).
+rounds every prescribed weight to something buildable from it, and a missing or
+malformed file means **no equipment awareness at all**, so weights that are not
+loadable can reach Strong. See [Equipment rounding](#equipment-rounding).
 
 ## Tools
 
-Thirteen, all defined in `src/personal_trainer/pt/tools.py`. The conversation
+Twelve, all defined in `src/personal_trainer/pt/tools.py`. The conversation
 loop is capped at **6** tool rounds; a normal turn needs 2–4.
 
 | Tool | Required args | Purpose |
 |---|---|---|
 | `read_state` | — | current programme position and pending workout |
-| `read_programme` | `programme_id` | registry entry |
+| `read_programme` | `programme_id` | registry entry (incl. Training Maxes) |
 | `read_history` | `programme_id` | recent sessions as a markdown table |
 | `read_reference` | `programme_id` | raw programme reference document |
 | `recommend_session` | `recommended_modality` | **the main entry point** (below) |
-| `adapt_workout` | `programme_id`, `prescription`, `adaptations`, `reason` | propose a deviation |
-| `generate_strong_workout` | `programme_id` | generate without saving |
+| `generate_strong_workout` | `programme_id` | build the next workout (Python) |
 | `validate_strong_csv` | `csv` | structural check on candidate text |
 | `save_strong_workout` | `programme_id`, `csv`, `label`, `date` | write to `generated/strong/` |
 | `reconcile_workout` | `programme_id` | post-session state update |
@@ -219,15 +227,16 @@ loop is capped at **6** tool rounds; a normal turn needs 2–4.
 
 ### `recommend_session` generates and saves
 
-`recommend_session` is not just advice. When the modality is `lifting` it runs
-the full generation pipeline and **writes the CSV to disk itself**, returning
-`saved_path`. The model does not have to remember to call a second tool, which
-was a real gap — it previously answered from history and never generated
-anything.
+`recommend_session` is not just advice. It runs the generation pipeline and
+**writes the CSV to disk itself**, returning `saved_path`. The model does not
+have to remember to call a second tool, which was a real gap — it previously
+answered from history and never generated anything.
 
-The payload also carries `adaptations` and `reasoning` from the prescription, so
-the assistant can tell you what it changed and why rather than presenting an
-adapted workout as programmed verbatim.
+The payload carries `label`, `week`, `day`, `difficulty`, `request_overrides`
+and `skipped` so the assistant can tell you which movements it pushed, backed
+off or dropped — and whether that came from your notes or from something you
+explicitly asked for — rather than presenting a modified workout as programmed
+verbatim. The programme itself is never rewritten.
 
 ### Choosing the modality
 
@@ -258,54 +267,104 @@ reference so your words ("I'm at week 3") map to a real week and session. Pass
 
 ## The Strong generation loop
 
-When the next session is lifting, the PT:
+When the next session is lifting, the generator:
 
-1. loads the programme reference, recent session history, state, the adaptation
-   policy and the equipment inventory;
-2. asks the LLM for a structured **prescription** — the training decision;
-3. asks the LLM to serialise it as a **Strong CSV**;
-4. validates it through **four gates**;
-5. on failure, replays the model's own previous CSV alongside the errors and
-   asks for a targeted repair;
-6. saves only a validated CSV to `generated/strong/` for import into Strong.
+1. works out the next `(week, day)` from the programme position;
+2. reads your Training Maxes (from `programmes.yaml`), the equipment inventory,
+   the coded J&T 2.0 tables and the recent condensed session records;
+3. asks the LLM for **one thing** — a difficulty score (1–5) per movement, read
+   from your recent notes;
+4. reads a small, fixed vocabulary of directives from your own request ("skip
+   squats", "light day", "go easy on deadlifts") and applies them on top of the
+   notes — never loads, reps or new exercises;
+5. computes every set, rep and weight in Python, applying the difficulty as a
+   multiplier and rounding each weight to something you can load;
+6. renders the Strong CSV, validates it against the day template's schema and
+   re-checks every working weight against your equipment;
+7. saves it to `generated/strong/` for import into Strong.
 
-Prescription and serialisation are separated so a formatting failure retries the
-serialisation, not the training decision.
+There is no retry loop, because the LLM never writes the CSV. If the difficulty
+call fails or returns junk, every movement defaults to score 3 (as programmed)
+and generation still succeeds.
 
-### Four validation gates
+### Difficulty
+
+The LLM's only contribution is one score per movement:
+
+| Score | Meaning | Effect |
+|---|---|---|
+| 1 | skip the movement | the exercise is dropped from the session |
+| 2 | back off | working weights ×0.975 |
+| 3 | as programmed (default) | ×1.0 |
+| 4 | push a little | working weights ×1.025 |
+| 5 | push | working weights ×1.05 |
+
+Scores come from the athlete's own words in the session notes — niggles, pain,
+form cues, energy. The model is told explicitly not to do arithmetic or pick
+loads. The multiplier applies to every working weight (including accessory loads
+estimated from history); warmups ramp to the modified working weight.
+
+#### Explicit requests
+
+You can also say what you want in the request itself. Python parses a small
+vocabulary before generation — no model arithmetic, no new exercises:
+
+| Request | Effect |
+|---|---|
+| `skip squats`, `leave out deadlifts` | score 1 for that movement |
+| `go easy on bench`, `light day` | score 2 |
+| `push squats`, `hard day` | score 4 |
+| `make squats 102.5kg for 5 sets` | ignored — no loads or set counts are accepted |
+
+Only movements programmed that day can be changed. A named movement that is not
+in the session is reported as `unmatched_requests` rather than applied to a
+similar lift, and an explicit request always wins over a score inferred from the
+notes. The assistant is told which scores came from `request_overrides` so it can
+say "you asked to skip squats" instead of blaming the notes.
+
+To check whether the notes-based scores are worth trusting, replay them over your
+own history:
+
+```bash
+PYTHONPATH=src .venv/bin/python scripts/backtest_difficulty.py --pairs 5
+```
+
+It prints the score the model would have given each movement in the next session,
+alongside the notes it used. It reads storage and calls the configured LLM but
+never writes. Use `--show-notes` to see the notes behind each score, or
+`--no-llm` to print the exercise lists without an API call.
+
+### Two deterministic validation gates
 
 | Gate | Owner | Checks |
 |---|---|---|
-| 1. Structural | Python | column count, types, required fields, against a schema taken from the day template; the date must match the supplied timestamp exactly |
-| 2. Equipment | Python | every prescribed weight is loadable with your own kit |
-| 3. Prescription fidelity | Python | the CSV still contains the prescription: each exercise has the working sets the decision named |
-| 4. Semantic | LLM | weights, reps and total volume are reasonable against programme and history |
+| Structural | Python | column count, types, required fields, against a schema taken from the day template; the date must match the supplied timestamp exactly |
+| Equipment | Python | every working weight is loadable with your own kit |
 
-Gates 1–3 are deterministic; gate 4 is a judgement call and is deliberately
-last, because judgement-based validation is what previously failed to
-converge. Bounded by `strong_generation.max_validation_retries` (default 3).
+Both are deterministic. Because Python writes the weights and rounds them
+against the same inventory the equipment gate checks, these are a bug-catcher
+rather than a repair loop. The old prescription-fidelity gate is gone: there is
+no separate "prescription" the CSV could drift from — Python builds exactly one
+object and renders it.
 
-Gate 3 exists because the CSV is a *copy* of the prescription, and a copy can
-silently drop sets. A live Week 1 Day 1 prescribed 4 working sets of T2a deadlift
-and emitted 1: the file was well-formed, every weight was loadable, and the LLM
-validator approved it. Gates 1, 2 and 4 all check the file; none checked that the
-file still contained the workout. This gate never looks at the programme — it
-only compares the copy against the thing it is a copy of.
+### Equipment rounding
 
+Every prescribed working weight is rounded to something buildable:
 
-### Targeted repair, not regeneration
-
-A retry does **not** start the session again. The prompt replays the previous
-CSV with the specific errors and instructs the model to fix only what is named,
-keeping the exercises, sets and reps that are not mentioned. Where an error
-carries a suggested weight, it must use exactly that one.
+- **Barbell** work snaps to a weight buildable from the owned plates, computed
+  with exact fractions. The usable step is the GCD of the plate sizes, not the
+  smallest plate — with 2.5kg and 1.25kg pairs, using the smallest would differ.
+- **Dumbbell** work snaps to a dumbbell you own.
+- **Unknown implements are rounded to the nearest 0.5kg**, never guessed at a
+  plate combination that may not exist. Strong encodes the implement in the name
+  (`Hammer Curl (Dumbbell)`) but not reliably (`T Bar Row` has no suffix).
+- **Training Maxes** live in `programmes.yaml` (`training_maxes`), keyed by lift,
+  and fall back to the documented defaults if absent.
 
 ### The date is supplied, never invented
 
-Python computes the session timestamp once per `generate()` and passes it to
-both the generation prompt and the validator, which requires exact string
-equality. The model must not copy a date out of the history sample or make one
-up — that regression stamped planned workouts weeks in the past.
+Python stamps every generated row with the session timestamp (it is not the
+LLM's to choose), and the validator requires it to match exactly.
 
 ### Condensed session records
 
@@ -324,15 +383,15 @@ date: 2026-06-23
 workout: 'J&T 2.0 - 4'
 workout_notes: 'bar speed slow on the last set'
 Squat (Barbell): ['60x5', '80x3', '97.5x10', '91x6', '91x6']
-Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10', '92.5x10', '92.5x10']
+Romanian Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10', '92.5x10', '92.5x10']
 notes:
   Squat (Barbell): 'knees caved, brace harder'
 ```
 
 A session costs ~74 tokens instead of ~430, so the same budget buys ~20 sessions
-of history instead of 1.4. The trade is deliberate: more context for slightly
-more tokens, because a single recent session does not tell the model what weight
-to put on a T Bar Row, and guessing is the failure that matters.
+of history instead of 1.4. Two things read them: the LLM uses the **notes** to
+score difficulty, and Python parses the **sets** to estimate a starting load for
+accessory movements (Epley, rescaled to the week's target reps).
 
 Three details matter:
 
@@ -359,31 +418,31 @@ Two properties are load-bearing:
   that the shape is right and that every set is a `weight x reps` pair, then
   passes the text through untouched.
 - **The Strong format comes from the day template.** The condensed records
-  deliberately drop the 15-column layout, so generation injects the current day's
-  fill-in template, whose header is the exact Strong layout. A workout is only
-  importable if it matches the athlete's file, so the format wins over the token
-  saving.
+  deliberately drop the 15-column layout, so the generator renders each workout
+  against the current day's fill-in template: its header defines the column
+  order and its schema is what the finished CSV is validated against. A workout
+  is only importable if it matches the athlete's file, so the template wins over
+  the token saving.
 
-## Equipment enforcement
+## Equipment rounding
 
-Python, not the LLM. Semantic validation failed earlier because it is a
-judgement call whose verdicts oscillated between attempts; equipment
-feasibility is arithmetic. A dumbbell weight is either in your inventory or it
-is not. Deterministic checks converge.
+Python, not the LLM. Semantic judgement belongs to the model; feasibility is
+arithmetic. A dumbbell weight is either in your inventory or it is not.
+`strong.equipment_rules.round_to_loadable` is what the generator calls on every
+target weight, and `validate_equipment` re-checks the finished working sets.
 
-- **Barbell** loads are checked by bounded subset-sum over your plates, in
+- **Barbell** loads are rounded by bounded subset-sum over your plates, in
   exact rational arithmetic. The unit is the **GCD** of your plate sizes, not
   the smallest plate — with both 0.5kg and 1.25kg plates the smallest is not a
-  divisor of the other, and using it silently rejects buildable loads.
-- **Dumbbell** weights must exist in your inventory exactly.
-- **Unknown implements are skipped, never guessed.** Strong encodes the
+  divisor of the other, and using it silently misses buildable loads.
+- **Dumbbell** weights snap to a dumbbell you own.
+- **Unknown implements are rounded to 0.5kg, never guessed.** Strong encodes the
   implement in the name (`Hammer Curl (Dumbbell)`) but not reliably (`T Bar
-  Row` has no suffix). Coverage is deliberately traded for never false-rejecting
-  a good workout.
-- **Warmups are exempt** — they are ramp-up weights, not prescribed loads.
+  Row` has no suffix).
+- **Warmups are exempt from the gate** — they are ramp-up weights, not
+  prescribed loads.
 
-Errors name the available alternative and are fed straight back as the repair
-prompt:
+When the gate rejects a hand-supplied CSV it names the available alternative:
 
 ```
 Squat (Barbell): 110.5kg cannot be loaded on a 20kg bar from the plates the
@@ -412,8 +471,8 @@ In step 4 the athlete talks to the PT about the session. Whatever they say (and
 whatever notes the Strong export already carried) is passed to
 `summarise_session` as `feedback` and folded verbatim into the session YAML's
 `workout_notes` / per-exercise `notes`. Generation reads those notes back out of
-the recent sessions, so telling the PT how a session went is what lets it adjust
-what it prescribes next time.
+the recent sessions and scores a difficulty from them, so telling the PT how a
+session went is what lets it push or back off the next one.
 
 Because feedback is part of the session record, it can only be recorded in a
 post-workout interaction. There is deliberately no way to log feedback outside a
@@ -445,10 +504,10 @@ Worth knowing about two of them:
   `data/` or Drive), and the session timestamp is pinned globally. Without those
   the wall clock would leak into the suite and cause spurious failures.
 
-Some tests still read the shipped `config/programmes.yaml` and
-`config/equipment.yaml`: those are application configuration (the programme
-registry and the athlete's kit), not personal training data, and asserting the
-shipped files parse is deliberate.
+Some tests read the committed fixture configuration under
+`tests/fixtures/data/config/` (`programmes.yaml`, `equipment.yaml`): the programme
+registry and the athlete's kit are application configuration, not personal
+training data, so they belong in the suite.
 
 ## Repository layout
 
@@ -475,13 +534,14 @@ src/
     equipment.py           inventory loading and prompt rendering
     models.py              pydantic models
     pt/                    coaching persona, context, decisions, memory, tools
+    jnt/                   coded J&T 2.0 ruleset, prescription engine, difficulty
     state/                 training_state.yaml manager
     sessions.py            condensed session records
     programmes/            programme registry
-    strong/                schema (from templates), structural + equipment +
-                           fidelity validation, generation and retry
+    strong/                schema (from templates), structural + equipment
+                           validation, generation pipeline
     integrations/          OpenRouter LLM client
-    validation/            action guardrails (adaptation policy, prescriptions)
+    validation/            action guardrails
     storage/               local + Google Drive backends
 tests/                     pytest suite
   fixtures/data/           self-contained example tree the tests run against

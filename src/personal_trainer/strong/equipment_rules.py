@@ -1,12 +1,15 @@
-"""Equipment enforcement: reject workouts the athlete cannot actually load.
+"""Equipment maths: round weights to loadable, reject workouts that aren't.
 
-This is deliberately Python, not the LLM. Semantic validation failed earlier
-because it is a *judgement* call — opinions that oscillated between attempts.
-Equipment feasibility is arithmetic: a dumbbell weight is either in the
-inventory or it is not, and a barbell load is either buildable from the owned
-plates or it is not. Deterministic checks converge; judgement checks do not.
+Two uses, both deterministic and both Python rather than the LLM:
 
-Two design choices keep this from becoming a new source of false rejections:
+1. ``round_to_loadable`` lets the generator turn an exact target weight into one
+   the athlete can actually build from their plates or dumbbells.
+2. ``validate_equipment`` is the gate that re-checks a finished workout's working
+   sets — belt and braces on top of (1), and the check that used to bounce
+   LLM-written weights back for a retry.
+
+Semantic judgement belongs to the model; feasibility is arithmetic. Two design
+choices keep the gate from becoming a source of false rejections:
 
 1. **Skip when the implement is unknown.** Strong encodes the implement in the
    exercise name (``Hammer Curl (Dumbbell)``) but not reliably (``T Bar Row``
@@ -17,13 +20,14 @@ Two design choices keep this from becoming a new source of false rejections:
    empty bar. Only working sets are checked.
 
 Errors are written to be actionable, naming the available alternative, because
-they are fed straight back to the model as the retry prompt.
+they can be shown to the user when a hand-supplied CSV is rejected.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+import math
 import re
 from fractions import Fraction
 from math import gcd
@@ -165,6 +169,39 @@ def _gcd(values: list[Fraction]) -> Fraction:
     for v in values:
         result = gcd(result, int(v * denominator))
     return Fraction(result, denominator) or Fraction(1)
+
+
+def _round_to(value: float, step: float) -> float:
+    """Round to the nearest multiple of `step`, half up, avoiding FP dust."""
+    if step <= 0:
+        return round(value, 2)
+    return round(math.floor(value / step + 0.5) * step, 2)
+
+
+def round_to_loadable(equipment: Equipment, exercise_name: str, target: float) -> float:
+    """Nearest weight the athlete can actually load for this exercise.
+
+    The generator computes an exact target and then rounds it here, so every
+    prescribed working weight is buildable with the owned kit:
+
+    - Dumbbell work snaps to a dumbbell the athlete owns.
+    - Barbell work snaps to a weight buildable from the owned plates.
+    - When the implement cannot be told from the exercise name, or the
+      inventory is empty/unknown, fall back to the nearest 0.5kg rather than
+      guessing a plate combination that may not exist.
+    """
+    target = max(0.0, float(target))
+    kind = implement_of(exercise_name)
+    if kind == "Dumbbell":
+        nearest = _nearest_dumbbell(equipment, target)
+        return nearest if nearest is not None else _round_to(target, 0.5)
+    if kind == "Barbell":
+        bar_weight = equipment.bars.get("barbell")
+        if bar_weight is not None:
+            nearest = _nearest_loadable(equipment, bar_weight, target)
+            if nearest is not None:
+                return nearest
+    return _round_to(target, 0.5)
 
 
 def resolve_column(header: list[str], schema: StrongSchema | None, name: str) -> int | None:

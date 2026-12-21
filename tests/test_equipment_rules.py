@@ -7,7 +7,7 @@ import itertools
 import pytest
 from conftest import DATA_DIR, SESSION_TIMESTAMP
 
-from personal_trainer.equipment import Equipment, Plate
+from personal_trainer.equipment import Equipment, Plate, load_equipment
 from personal_trainer.strong.equipment_rules import (
     implement_of,
     is_warmup,
@@ -193,28 +193,15 @@ def test_real_inventory_loads_itself():
             _csv(_row("Hammer Curl (Dumbbell)", "1", str(weight))), equipment) == []
 
 
-def test_equipment_errors_reach_the_generation_loop(strong_service, stub_llm):
-    """The gate must run inside generate(), not just exist as a function."""
-    from test_strong_generation import prescription_response, validation_response
-    from conftest import make_llm_response
+def test_generated_workout_passes_the_equipment_gate(strong_service):
+    """Python rounds every weight, so the equipment gate accepts the output.
 
-    good = "\n".join([
-        HEADER,
-        _row("Squat (Barbell)", "1", "100", "5"),
-    ]) + "\n"
-    bad = "\n".join([
-        HEADER,
-        _row("Squat (Barbell)", "1", "110.5", "5"),
-    ]) + "\n"
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + bad + "```"),
-        make_llm_response("```csv\n" + good + "```"),
-        validation_response(),
-    ]
+    The gate used to reject LLM-written weights and force a retry; now the
+    generator is the only thing that writes weights, and it rounds them against
+    the same inventory the gate checks.
+    """
+    equipment = load_equipment(DATA_DIR / "config" / "equipment.yaml")
     result = strong_service.generate("jnt_2")
     assert result.success, result.errors
-    # It had to retry, so the equipment gate rejected the first attempt.
-    assert result.attempts == 2
-    retry_prompt = stub_llm.calls[2]["messages"][-1]["content"]
-    assert "cannot be loaded" in retry_prompt
+    errors = validate_equipment(result.csv, equipment)
+    assert errors == [], errors

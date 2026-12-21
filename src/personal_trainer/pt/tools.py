@@ -14,18 +14,18 @@ import re
 from datetime import datetime
 from typing import Any, Callable
 
+from ..equipment import load_equipment_from_storage
 from ..integrations.llm import LLMClient
 from ..programmes.manager import ProgrammeManager
 from ..config import Settings
 from ..sessions import SessionSummaries
 from ..state.manager import StateManager
 from ..storage.base import StorageBackend
+from ..strong.equipment_rules import validate_equipment
 from ..strong.generation import StrongGenerationService
 from ..strong.validation import validate_strong_csv
 from ..validation.actions import (
     ActionValidationError,
-    validate_adaptation,
-    validate_prescription,
     validate_programme_id,
 )
 from . import context as ctx
@@ -162,32 +162,34 @@ def _recommend_note(has_history: bool) -> str:
         "Week 1 Day 1 from the programme reference. "
         "CRITICAL: null last_completed means START FROM WEEK 1 DAY 1, A NEW CYCLE. "
         "Do NOT ask the user to confirm anything — just recommend and generate. "
-        "Use programme_positions to determine where the user is in the programme. "
-        "Read the programme reference document (via read_reference tool) to find "
-        "the exact next session based on programme position. "
-        "If last_completed has a position, the next session is the one AFTER it.",
+        "The next session has already been generated: use strong_generation.label, "
+        "strong_generation.week and strong_generation.day as the session you are "
+        "recommending. Do not recompute it from the reference.",
     ]
     if has_history:
         parts.append(
             "Do NOT use recent_history_md for programme position — it shows PREVIOUS "
-            "cycles. recent_history_md is only for: (1) building advice, (2) setting "
-            "specific weights. When recommending, cite actual recent sessions — e.g. "
-            "'your pace has been improving so hold the same pace for longer'. "
+            "cycles. recent_history_md is only for: (1) building advice, (2) explaining "
+            "the difficulty scores the generator applied. When recommending, cite "
+            "actual recent sessions — e.g. 'your pace has been improving so hold the "
+            "same pace for longer'. "
             "Do NOT pattern-match on recent history distances."
         )
     else:
         parts.append(
             "No history was sent with this call, because the modality decides it and "
             "lifting history is not what you are planning. Base the recommendation on "
-            "the programme reference and programme position alone. If you later need "
-            "lifting history to set weights, the read_history tool will fetch it."
+            "the programme reference and programme position alone."
         )
     parts.append(
         "When recommending, say where the next session sits in the programme "
-        "(e.g. 'Week 1 Day 1'). "
-        "If strong_generation.adaptations is non-empty, tell the user what you changed "
-        "and why, distinguishing it from what the programme prescribed. If it is "
-        "empty, the workout is programmed verbatim."
+        "(e.g. 'Week 1 Day 1'). The generator runs the programme ruleset itself; "
+        "if strong_generation.difficulty names any exercises scored other than 3, "
+        "tell the user which movements were pushed harder or backed off and why. "
+        "Scores in strong_generation.request_overrides came from the athlete's "
+        "own request — say so rather than blaming the notes. If "
+        "strong_generation.skipped is non-empty, say which movements were left "
+        "out. Otherwise the workout is programmed verbatim."
     )
     return " ".join(parts)
 
@@ -248,11 +250,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "description": (
                 "Recommend today's session. You MUST call this for any 'what next' / "
                 "'what should I do today' question rather than answering from history. "
-                "Considers active programmes, programme position, recent training balance, "
-                "recovery/gaps and preferences. Generates a Strong CSV, validates it, "
+                "Python works out the next programme position, reads the athlete's recent "
+                "notes to score how hard to push each movement, then builds the workout "
+                "from the coded J&T 2.0 ruleset. Generates a Strong CSV, validates it, "
                 "saves it to generated/strong/ and returns saved_path — so the user gets "
-                "an importable file, not prose. Returns the recommendation, the reasoning, "
-                "and alternatives."
+                "an importable file, not prose. Returns the position, the per-exercise "
+                "difficulty scores and any movements skipped."
             ),
             "parameters": {
                 "type": "object",
@@ -266,32 +269,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "adapt_workout",
-            "description": (
-                "Propose a small, explicit adaptation to a programmed workout (load, reps, "
-                "volume, rest, permitted substitution). Python validates "
-                "the adaptation against the adaptation policy before it is accepted."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "programme_id": {"type": "string"},
-                    "prescription": {"type": "object"},
-                    "adaptations": {"type": "array", "items": {"type": "object"}},
-                    "reason": {"type": "string"},
-                },
-                "required": ["programme_id", "prescription", "adaptations", "reason"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "generate_strong_workout",
             "description": (
                 "Generate the next fully populated Strong-compatible CSV for a lifting "
-                "programme. Python validates the CSV and sends validation errors back to "
-                "the LLM for correction, retrying up to the configured limit."
+                "programme. Python builds it deterministically from the coded programme "
+                "ruleset; the LLM only supplies the per-exercise difficulty score."
             ),
             "parameters": {
                 "type": "object",
@@ -501,7 +483,6 @@ class ToolExecutor:
             "read_history": self._read_history,
             "read_reference": self._read_reference,
             "recommend_session": self._recommend_session,
-            "adapt_workout": self._adapt_workout,
             "generate_strong_workout": self._generate_strong_workout,
             "validate_strong_csv": self._validate_strong_csv,
             "save_strong_workout": self._save_strong_workout,
@@ -606,8 +587,9 @@ class ToolExecutor:
         service = DecisionService(self._programmes, self._storage)
         context = service.build_context(state, user_request=args.get("user_request", ""))
 
-        # Give the LLM the programme position and let it read the reference document
-        # to figure out the next session. No programmatic next-workout identification.
+        # Give the LLM the programme position so it can explain where the
+        # athlete is; the generator (below) identifies and builds the next
+        # session itself, from the coded ruleset.
         programme_positions = {}
         for programme in context.active_programmes:
             cached = state.programmes.get(programme.id)
@@ -666,9 +648,14 @@ class ToolExecutor:
                 "csv": gen_result.csv,
                 "message": gen_result.message,
                 "errors": gen_result.errors,
+                "label": gen_result.label,
+                "week": gen_result.week,
+                "day": gen_result.day,
+                "difficulty": gen_result.difficulty,
+                "skipped": gen_result.skipped,
+                "request_overrides": gen_result.request_overrides,
+                "unmatched_requests": gen_result.unmatched_requests,
                 "saved_path": None,
-                "adaptations": (gen_result.prescription or {}).get("adaptations") or [],
-                "reasoning": (gen_result.prescription or {}).get("reasoning"),
             }
             if gen_result.success and gen_result.csv:
                 payload.update(self._persist_generated(programme, gen_result))
@@ -683,10 +670,10 @@ class ToolExecutor:
         file could not be written so the LLM never claims a file exists when
         it does not.
         """
-        from ..models import WorkoutRef
+        from ..models import ProgrammePosition, WorkoutRef
 
         date = datetime.now().strftime("%Y-%m-%d")
-        label = (gen_result.prescription or {}).get("label") or programme.name
+        label = gen_result.label or programme.name
         try:
             path = self._strong.save(programme.id, gen_result.csv, label, date)
         except Exception as exc:  # validation refused it, or storage failed
@@ -696,9 +683,17 @@ class ToolExecutor:
                 "note": "The workout was generated but NOT written to disk. "
                         "Do not tell the user it is saved or ready to import.",
             }
+        position = None
+        if gen_result.week is not None and gen_result.day is not None:
+            position = ProgrammePosition(week=gen_result.week, session=f"day_{gen_result.day}")
         self._state.set_pending(
             programme.id,
-            WorkoutRef(id=f"{date}:{label}", date=date, label=label),
+            WorkoutRef(
+                id=f"{date}:{label}",
+                date=date,
+                label=label,
+                programme_position=position,
+            ),
         )
         return {
             "saved_path": path,
@@ -716,32 +711,25 @@ class ToolExecutor:
         df = pd.read_csv(io.StringIO(csv_content))
         return df.tail(20).to_markdown(index=False)
 
-    def _adapt_workout(self, args: dict) -> dict:
-        validate_programme_id(args["programme_id"], self._active_ids())
-        validate_prescription(args.get("prescription"))
-        programme = self._programmes.get(args["programme_id"])
-        validate_adaptation(args.get("adaptations"), programme.adaptation_policy)
-        return {
-            "ok": True,
-            "adapted_prescription": args["prescription"],
-            "adaptations": args["adaptations"],
-            "reason": args.get("reason", ""),
-            "note": "Adaptation accepted within policy. Prescription vs adaptation "
-                    "must be reported separately to the user.",
-        }
-
     def _generate_strong_workout(self, args: dict) -> dict:
         validate_programme_id(args["programme_id"], self._active_ids())
+        programme = self._programmes.get(args["programme_id"])
         result = self._strong.generate(args["programme_id"], args.get("user_request", ""))
         payload = {
             "ok": result.success,
-            "attempts": result.attempts,
             "message": result.message,
             "errors": result.errors,
+            "label": result.label,
+            "week": result.week,
+            "day": result.day,
+            "difficulty": result.difficulty,
+            "skipped": result.skipped,
+            "request_overrides": result.request_overrides,
+            "unmatched_requests": result.unmatched_requests,
+            "saved_path": None,
         }
-        if result.success:
-            payload["csv"] = result.csv
-            payload["prescription"] = result.prescription
+        if result.success and result.csv:
+            payload.update(self._persist_generated(programme, result))
         return payload
 
     def _validate_strong_csv(self, args: dict) -> dict:
@@ -750,6 +738,10 @@ class ToolExecutor:
             return {"ok": False, "error": "No active lifting programme."}
         schema = self._strong.schema(active[0].id)
         errors = validate_strong_csv(args["csv"], schema, expected_date=args.get("date"))
+        equipment = load_equipment_from_storage(
+            self._storage, self._settings.folders.equipment_config
+        )
+        errors += validate_equipment(args["csv"], equipment, schema=schema)
         return {"ok": not errors, "errors": errors}
 
     def _save_strong_workout(self, args: dict) -> dict:

@@ -64,14 +64,19 @@ def _looks_like_date(value: str) -> bool:
 # from. Keyed by column name.
 _TEMPLATE_TYPES: dict[str, tuple[str, bool]] = {
     "Date": ("date", True),
-    "Timezone": ("string", True),
+    # Timezone is blank in the fill-in templates and the session timestamp carries
+    # no timezone string, so the generator leaves it blank (Strong fills it in on
+    # import). Requiring it here would reject every faithful fill of the template.
+    "Timezone": ("string", False),
     "Workout": ("string", True),
     "Workout Duration (s)": ("integer", True),
     "Group": ("string", False),
     "Exercise": ("string", True),
     "Set": ("string", True),
     "Weight (kg)": ("number", True),
-    "Reps": ("integer", True),
+    # Reps is blank on warmup rows in the templates (a warmup has no target reps),
+    # so it is populated per working set, not every row.
+    "Reps": ("integer", False),
     "RPE": ("number", False),
     "Distance (m)": ("number", False),
     "Duration (s)": ("integer", False),

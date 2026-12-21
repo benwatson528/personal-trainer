@@ -13,7 +13,7 @@ from personal_trainer.sessions import SessionSummaries
 
 BODY = """
 Squat (Barbell): ['60x5', '80x3', '97.5x10', '91x6', '91x6']
-Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10', '92.5x10', '92.5x10']
+Romanian Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10', '92.5x10', '92.5x10']
 Hammer Curl (Dumbbell): ['20x20', '20x20', '20x20']
 """
 
@@ -33,7 +33,7 @@ def test_round_trips_a_session(summaries, storage):
         # quoted defensively rather than trusted to stay plain.
         "workout: 'J&T 2.0 - 4'\n"
         "Squat (Barbell): ['60x5', '80x3', '97.5x10', '91x6', '91x6']\n"
-        "Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10', '92.5x10', '92.5x10']\n"
+        "Romanian Deadlift (Barbell): ['60x3', '92.5x10', '92.5x10', '92.5x10', '92.5x10']\n"
         "Hammer Curl (Dumbbell): ['20x20', '20x20', '20x20']\n"
     )
 
@@ -125,37 +125,47 @@ def test_generation_uses_the_condensed_records(strong_service, storage):
     SessionSummaries(storage, "sessions").save(
         "2026-06-23", "Legs", "Squat (Barbell): ['97.5x10']\n"
     )
-    programme = strong_service._programmes.get("jnt_2")
-    text = strong_service._sample_history(programme)
+    text = strong_service._sample_history()
     assert "Squat (Barbell): ['97.5x10']" in text
     assert "raw rows" not in text
 
 
 def test_generation_says_so_when_no_sessions_exist(strong_service):
-    programme = strong_service._programmes.get("jnt_2")
-    assert "No condensed session records" in strong_service._sample_history(programme)
+    assert "No condensed session records" in strong_service._sample_history()
 
 
-def test_generation_shows_the_strong_header_from_the_day_template(
-    strong_service, state_manager
-):
-    """The CSV header the model must copy now comes from the day template,
-    which is injected into the generation messages."""
-    programme = strong_service._programmes.get("jnt_2")
-    text = strong_service._generation_messages(
-        programme=programme,
-        reference="ref",
-        sample="sample",
-        state=state_manager.load(),
-        user_request="",
-        prescription={"label": "J&T 2.0 - 1"},
-        retry_errors=None,
-    )[0]["content"]
-    assert "## Day template" in text
-    assert (
-        "Date,Timezone,Workout,Workout Duration (s),Group,Exercise,Set,"
-        "Weight (kg),Reps" in text
+def test_records_parse_sets_for_the_generator(summaries, storage):
+    """The generator reads structured sets back out of the same records."""
+    summaries.save(
+        "2026-06-23",
+        "Legs",
+        "Squat (Barbell): ['60x5', '97.5x10', '91x6']\n"
+        "Hammer Curl (Dumbbell): ['20x20', '20x20']\n",
     )
+    records = summaries.records()
+    assert len(records) == 1
+    record = records[0]
+    assert record["workout"] == "Legs"
+    assert record["sets"]["Squat (Barbell)"] == [(60.0, 5), (97.5, 10), (91.0, 6)]
+    assert record["sets"]["Hammer Curl (Dumbbell)"] == [(20.0, 20), (20.0, 20)]
+
+
+def test_records_carry_notes_and_are_newest_first(summaries, storage):
+    summaries.save("2026-06-01", "Legs", "Squat (Barbell): ['100x5']\n")
+    summaries.save("2026-07-01", "Upper", NOTES_BODY)
+    records = summaries.records()
+    assert [r["workout"] for r in records] == ["Upper", "Legs"]
+    newest = records[0]
+    assert newest["workout_notes"] == "bar speed slow on the last set"
+    assert newest["notes"]["Pull Up"] == "narrow grip"
+    assert newest["notes"]["Squat (Barbell)"] == "knees caved, brace harder"
+
+
+def test_records_respect_the_limit_and_skip_junk(summaries, storage):
+    for day in ("2026-06-01", "2026-07-01", "2026-08-01"):
+        summaries.save(day, "Legs", "Squat (Barbell): ['100x5']\n")
+    assert len(summaries.records(limit=2)) == 2
+    assert len(summaries.records()) == 3
 
 
 # --- notes ------------------------------------------------------------------
@@ -255,6 +265,6 @@ def test_generation_prompt_tells_the_model_notes_are_kept(summaries, strong_serv
     """A condensed record that silently drops the notes would be worse than the
     raw rows it replaces, so the reader must be told they are there."""
     SessionSummaries(storage, "sessions").save("2026-06-23", "Legs", NOTES_BODY)
-    text = strong_service._sample_history(strong_service._programmes.get("jnt_2"))
+    text = strong_service._sample_history()
     assert "narrow grip" in text
     assert "notes:" in text

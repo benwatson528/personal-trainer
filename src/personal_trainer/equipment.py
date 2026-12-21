@@ -5,9 +5,9 @@ root — i.e. Drive) because it is a per-athlete inventory that changes
 independently of the app settings: you gain or lose a pair of dumbbells and edit
 one list, with no code change.
 
-The inventory is presented to the LLM as context only. Python never decides
-what weight to prescribe — that judgement, including how to improvise when an
-exact weight is unreachable, stays with the model.
+The inventory is what Python rounds every prescribed weight against (see
+`strong.equipment_rules.round_to_loadable`), so a generated workout is always
+buildable from the athlete's own kit.
 """
 
 from __future__ import annotations

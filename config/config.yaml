@@ -30,9 +30,9 @@ llm:
   price_out: 5.00
 
 strong_generation:
-  max_validation_retries: 3
   # Condensed session records (written by the LLM after each workout) shown as
-  # the athlete's training history.
+  # the athlete's training history AND read by Python to estimate accessory
+  # loads from what was actually lifted.
   history_sample_sessions: 20
 
 folders:

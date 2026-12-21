@@ -34,6 +34,21 @@ def test_valid_csv_passes():
     assert errors == []
 
 
+def test_faithful_template_fill_passes():
+    """A generator output that fills the template as-is: Timezone blank (as in
+    the template) and no Reps on warmup rows. This is what the day template
+    declares, so it must validate."""
+    rows = [
+        HEADER,
+        '2026-09-27 18:00:00,,J&T 2.0 - Week 1 Day 1,1,,Squat (Barbell),W,60,,,,,60,,Warmup',
+        '2026-09-27 18:00:00,,J&T 2.0 - Week 1 Day 1,1,,Squat (Barbell),1,100,5,,,,180,,RM set',
+        '2026-09-27 18:00:00,,J&T 2.0 - Week 1 Day 1,1,,Squat (Barbell),2,100,5,,,,180,,RM set',
+    ]
+    errors = validate_strong_csv("\n".join(rows) + "\n", real_schema())
+    assert errors == []
+
+
+
 def test_wrong_column_count_detected():
     rows = [
         HEADER,

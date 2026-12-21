@@ -44,6 +44,15 @@ from .storage.base import StorageBackend
 # reader infers ramp, top set and backoff from the order, so the extractor never
 # has to guess which of those a set was, and cannot label it wrongly.
 _SET_RE = re.compile(r"^\d+(?:\.\d+)?\s*[x×]\s*\d+$")
+_SET_VALUE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[x×X]\s*(\d+)\s*$")
+
+
+def _parse_set(value: str) -> tuple[float, int] | None:
+    """Parse a recorded set (`'60x5'`) into (weight_kg, reps)."""
+    match = _SET_VALUE_RE.match(str(value or ""))
+    if match is None:
+        return None
+    return float(match.group(1)), int(match.group(2))
 
 
 def _slug(text: str | None) -> str:
@@ -191,6 +200,53 @@ class SessionSummaries:
             except FileNotFoundError:
                 continue
         return "\n\n".join(b for b in blocks if b)
+
+    def records(self, limit: int = 20) -> list[dict]:
+        """Recent sessions as structured records, newest first.
+
+        Used by the J&T generator to estimate accessory loads from what the
+        athlete actually lifted, and to hand the notes to the LLM. Each record:
+
+            {"date": str, "workout": str,
+             "sets": {exercise: [(weight, reps), ...]},
+             "notes": {exercise: str}, "workout_notes": str}
+
+        A file that cannot be parsed is skipped rather than failing the run:
+        the history is a cache, and one bad record must not block a workout.
+        """
+        window = self.paths()
+        if limit and limit > 0:
+            window = window[:limit]
+        out: list[dict] = []
+        for path in window:
+            try:
+                data = yaml.safe_load(self._storage.read(path)) or {}
+            except (FileNotFoundError, yaml.YAMLError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            sets: dict[str, list[tuple[float, int]]] = {}
+            for key, value in data.items():
+                if key in {"date", "workout", "programme", "notes", "workout_notes"}:
+                    continue
+                if not isinstance(value, list):
+                    continue
+                parsed = [p for p in (_parse_set(item) for item in value) if p]
+                if parsed:
+                    sets[str(key)] = parsed
+            notes = data.get("notes")
+            out.append(
+                {
+                    "date": str(data.get("date", "")),
+                    "workout": str(data.get("workout", "")),
+                    "sets": sets,
+                    "notes": {str(k): str(v) for k, v in notes.items()}
+                    if isinstance(notes, dict)
+                    else {},
+                    "workout_notes": str(data.get("workout_notes", "") or ""),
+                }
+            )
+        return out
 
     def workout_name(self, body: str) -> str | None:
         """The workout name in a summary body, if the extractor supplied one.

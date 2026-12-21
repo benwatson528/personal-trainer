@@ -16,9 +16,9 @@ Each workout has tiers T1, T2a, T2b, T2c, T3a, T3b, T3c, T3d.
 
 | Day | T1 | T2a | T2b | T2c | T3a | T3b | T3c | T3d |
 |-----|-----|------|------|------|------|------|------|------|
-| 1 | Squat (Barbell) | Deadlift (Barbell) | Chest Supported Row (Dumbbell) | Skullcrusher (Barbell) | T Bar Row (Barbell) | Hammer Curl (Dumbbell) | — | — |
+| 1 | Squat (Barbell) | Romanian Deadlift (Barbell) | Chest Supported Row (Dumbbell) | Skullcrusher (Barbell) | T Bar Row (Barbell) | Hammer Curl (Dumbbell) | — | — |
 | 2 | Bench Press (Barbell) | Bench Press - Close Grip (Barbell) | Seated Overhead Press (Dumbbell) | Shrug (Dumbbell) | Incline Bench Press (Dumbbell) | Reverse Fly (Dumbbell) | — | — |
-| 3 | Deadlift (Barbell) | Squat (Barbell) | Pullover (Dumbbell) | Hip Thrust (Barbell) | Bent Over Row (Barbell) | Bicep Curl (Dumbbell) | — | — |
+| 3 | Romanian Deadlift (Barbell) | Squat (Barbell) | Pullover (Dumbbell) | Hip Thrust (Barbell) | Bent Over Row (Barbell) | Bicep Curl (Dumbbell) | — | — |
 | 4 | Overhead Press (Barbell) | Legs Up Bench (Barbell) | Landmine Shoulder Press (Barbell) | Tricep Kickback Dumbbell | Shrug (Dumbbell) | Incline Curl (Dumbbell) | — | — |
 
 ## T1 Structure & Progression
@@ -52,7 +52,7 @@ The 1RM case is listed separately because the formula inverts the Epley estimate
 which is unreliable at a single rep — a one-rep set is the maximum itself, so take
 the TM directly.
 
-| Rep target | RM attempt weight | Squat (TM 130) | Deadlift (TM 185) |
+| Rep target | RM attempt weight | Squat (TM 130) | Romanian Deadlift (TM 185) |
 |------------|-------------------|----------------|-------------------|
 | 10RM | 75.0% of TM | 97.5kg | 138.75kg |
 | 8RM | 78.9% of TM | 102.5kg | 146kg |
@@ -104,7 +104,7 @@ This is the single most common error in this programme. Look up the T2a
 exercise in the day's row of the Workout Structure table, then use *that
 exercise's* TM.
 
-Worked example, Week 1, Day 1: T2a is `Deadlift (Barbell)`, whose TM is 185.
+Worked example, Week 1, Day 1: T2a is `Romanian Deadlift (Barbell)`, whose TM is 185.
 50% of 185 = **92.5kg**. It is not 65kg — 65kg is 50% of the *squat* TM of 130,
 which is the T1 lift that day and has nothing to do with T2a.
 
@@ -183,7 +183,7 @@ not the tier's working rest.
 
 ## Weight Calculation
 
-The AI agent must calculate and populate the exact weight for every exercise in the Strong CSV template. Use the programme reference (Training Max percentages, RM targets) and the user's recent workout history to determine what weight should be used. Do NOT leave weights blank or ask the user to figure out MRS — the agent determines the weight based on what the user has been lifting recently and the programme prescription.
+The workout engine calculates and populates the exact weight for every exercise in the Strong CSV template. It uses the Training Max percentages and RM targets in this document, the Training Maxes below, and the athlete's recent history for MRS movements. Weights are rounded to what the athlete's equipment can actually load. The conversational model does not choose loads — it only reads the athlete's session notes to score how hard to push each movement. Do NOT leave weights blank or ask the user to figure out MRS.
 
 ## User's Training Maxes
 
@@ -191,7 +191,7 @@ The AI agent must calculate and populate the exact weight for every exercise in 
 |----------|---------|
 | Squat (Barbell) | 130 |
 | Bench Press (Barbell) | 106 |
-| Deadlift (Barbell) | 185 |
+| Romanian Deadlift (Barbell) | 185 |
 | Overhead Press (Barbell) | 65 |
 
 Accessory movements (T2b/T2c/T3) have no TM — they use MRS, so their weight

@@ -50,8 +50,8 @@ class LLMConfig(BaseModel):
 
 
 class StrongGenerationConfig(BaseModel):
-    max_validation_retries: int = 3
-    # Condensed session records shown to the LLM as training history.
+    # Condensed session records shown to the LLM as training history (and read
+    # by Python to estimate accessory loads).
     history_sample_sessions: int = 20
 
 

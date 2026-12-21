@@ -112,24 +112,23 @@ def test_describe_brief_is_empty_without_an_inventory():
     assert Equipment().describe_brief() == ""
 
 
-def test_generation_prompt_carries_the_equipment(strong_service, stub_llm):
-    """End to end: the inventory reaches the generator's prompt, not just the loader."""
-    from test_strong_generation import (
-        VALID_CSV, prescription_response, validation_response,
-    )
-    from conftest import make_llm_response
+def test_generation_rounds_every_weight_to_the_inventory(strong_service):
+    """End to end: the generator prescribes only weights the athlete can load."""
+    from personal_trainer.equipment import load_equipment_from_storage
+    from personal_trainer.strong.equipment_rules import implement_of
 
-    stub_llm.responses = [
-        prescription_response(),
-        make_llm_response("```csv\n" + VALID_CSV + "```"),
-        validation_response(),
-    ]
-    result = strong_service.generate("jnt_2", "what next?")
-
+    inventory = load_equipment_from_storage(strong_service._storage, "config/equipment.yaml")
+    result = strong_service.generate("jnt_2")
     assert result.success, result.errors
-    # The prescription call carries the equipment block.
-    assert "Equipment available" in stub_llm.calls[0]["messages"][-1]["content"]
-    # So does the CSV-writing call.
-    assert "Equipment available" in stub_llm.calls[1]["messages"][-1]["content"]
-    # And the system prompt states the constraint.
-    assert "loadable with the equipment" in stub_llm.calls[1]["messages"][0]["content"]
+
+    import csv as _csv
+    import io
+
+    reader = _csv.DictReader(io.StringIO(result.csv))
+    checked = 0
+    for row in reader:
+        weight = float(row["Weight (kg)"])
+        if implement_of(row["Exercise"]) == "Dumbbell":
+            assert weight in inventory.dumbbells, row
+            checked += 1
+    assert checked, "expected at least one dumbbell prescription to check"
