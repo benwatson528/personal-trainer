@@ -177,8 +177,9 @@ sudo systemctl enable caddy
 
 **DNS** (at names.co.uk or wherever the zone is hosted): create **A records** for `personaltrainer` and `pt` → `159.65.85.33`.
 
-**Firewall** — open 80/443 for ACME + HTTPS, and check the DigitalOcean cloud firewall too:
+**Firewall** — open 80/443 for ACME + HTTPS and 22 for SSH/deployment. UFW alone isn't enough: the DigitalOcean cloud firewall must also allow TCP 22 (from GitHub Actions or your admin IP) or CI SSH will silently time out. The PT API on 8000 must stay denied.
 ```bash
+sudo ufw allow 22/tcp      # SSH / GitHub Actions deploy
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 sudo ufw allow 3000/tcp   # only if you use Option B port 3000 instead of host 8080
@@ -270,7 +271,7 @@ jobs:
           REMOTE
 ```
 
-Note: the workflow only restarts the PT API and syncs code. If you change Open WebUI config, do it manually (or extend the remote block to restart it).
+Note: the workflow only restarts the PT API and syncs code. The `deploy` user needs passwordless sudo for the `systemctl restart` step (for example `echo 'deploy ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/deploy`); otherwise the restart fails. If you change Open WebUI config, do it manually (or extend the remote block to restart it).
 
 ## 8. Verify the full stack
 
@@ -300,4 +301,4 @@ Log in, pick `personal-trainer`, and ask "give me a workout".
 - Open WebUI sign-in is the login wall; disable new signups to keep it to your account
 - Deploy key in GitHub Secrets can only SSH as `deploy`
 - `.env` and `secrets/` are copied manually once and excluded from rsync
-- DigitalOcean cloud firewall + UFW both allow only 80/443 (and 8000 denied) — verify `:8000` is not reachable externally
+- DigitalOcean cloud firewall + UFW allow 80/443 and 22 (key-only SSH for deploys), and deny 8000 — verify `:8000` is not reachable externally. If 22 is closed, GitHub Actions deploy times out; open it in both layers or use the DO web console to run `sudo ufw allow OpenSSH`.

@@ -18,7 +18,19 @@ jobs:
 
       - name: Install dependencies locally (sanity check)
         run: |
-          python -m pip install -e '.[dev]'
+          python -m pip install -e '.[dev,drive]'
+
+      - name: Check SSH reachability
+        env:
+          DROPLET_HOST: ${{ secrets.DROPLET_HOST }}
+          DROPLET_USER: ${{ secrets.DROPLET_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          eval "$(ssh-agent -s)"
+          echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+            "$DROPLET_USER@$DROPLET_HOST" 'true' \
+            || { echo "SSH to $DROPLET_HOST failed. Check that TCP 22 is allowed in the DigitalOcean cloud firewall and UFW, and that DROPLET_HOST, DROPLET_USER and SSH_PRIVATE_KEY are correct." >&2; exit 1; }
 
       - name: Deploy to droplet
         env:
@@ -50,7 +62,7 @@ jobs:
             if [ ! -d .venv ]; then
               python3 -m venv .venv
             fi
-            .venv/bin/pip install -q -e '.[dev]'
+            .venv/bin/pip install -q -e '.[dev,drive]'
 
             if [ ! -f secrets/gdrive_token.json ]; then
               echo "WARNING: secrets not present on droplet - copy them manually first" >&2
