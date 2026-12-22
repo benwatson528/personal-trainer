@@ -253,6 +253,7 @@ jobs:
           rsync -avz --delete \
             -e "ssh -o StrictHostKeyChecking=accept-new" \
             --exclude='.venv/' --exclude='open-webui-venv/' --exclude='secrets/' \
+            --exclude='.env' --exclude='.env.*' \
             --exclude='data/' --exclude='logs/' --exclude='pt.log' \
             --exclude='.git/' --exclude='__pycache__/' --exclude='.pytest_cache/' \
             ./ "$DROPLET_USER@$DROPLET_HOST:/home/deploy/personal-trainer/"
@@ -271,7 +272,13 @@ jobs:
           REMOTE
 ```
 
-Note: the workflow only restarts the PT API and syncs code. The `deploy` user needs passwordless sudo for the `systemctl restart` step (for example `echo 'deploy ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/deploy`); otherwise the restart fails. If you change Open WebUI config, do it manually (or extend the remote block to restart it).
+Note: the workflow only restarts the PT API and syncs code. The `deploy` user needs passwordless sudo for the restart step. On the droplet, as root, add a narrow rule (for example):
+```bash
+echo 'deploy ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart personal-trainer' | sudo tee /etc/sudoers.d/deploy-pt
+sudo chmod 0440 /etc/sudoers.d/deploy-pt
+sudo visudo -cf /etc/sudoers.d/deploy-pt
+```
+Otherwise the restart step fails with a clear error. The workflow excludes `.env`/`.env.*` from rsync so manual secrets are not deleted. If you change Open WebUI config, do it manually (or extend the remote block to restart it).
 
 ## 8. Verify the full stack
 
