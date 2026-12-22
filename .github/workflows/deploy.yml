@@ -69,7 +69,7 @@ jobs:
             --exclude='.pytest_cache/' \
             ./ "$DROPLET_USER@$DROPLET_HOST:/home/deploy/personal-trainer/"
 
-          ssh "$DROPLET_USER@$DROPLET_HOST" <<'REMOTE'
+          ssh "$DROPLET_USER@$DROPLET_HOST" 'bash -s' <<'REMOTE'
             set -e
             cd /home/deploy/personal-trainer
 
