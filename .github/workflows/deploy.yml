@@ -32,6 +32,18 @@ jobs:
             "$DROPLET_USER@$DROPLET_HOST" 'true' \
             || { echo "SSH to $DROPLET_HOST failed. Check that TCP 22 is allowed in the DigitalOcean cloud firewall and UFW, and that DROPLET_HOST, DROPLET_USER and SSH_PRIVATE_KEY are correct." >&2; exit 1; }
 
+      - name: Back up remote .env
+        env:
+          DROPLET_HOST: ${{ secrets.DROPLET_HOST }}
+          DROPLET_USER: ${{ secrets.DROPLET_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          eval "$(ssh-agent -s)"
+          echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+          ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+            "$DROPLET_USER@$DROPLET_HOST" \
+            'test -f /home/deploy/personal-trainer/.env || { echo "ERROR: remote .env is missing; restore it before deploying." >&2; exit 1; }; cp -a /home/deploy/personal-trainer/.env /tmp/personal-trainer-env-backup && echo "Backed up remote .env"'
+
       - name: Deploy to droplet
         env:
           DROPLET_HOST: ${{ secrets.DROPLET_HOST }}
@@ -61,6 +73,16 @@ jobs:
             set -e
             cd /home/deploy/personal-trainer
 
+            if [ ! -f .env ]; then
+              if [ -f /tmp/personal-trainer-env-backup ]; then
+                mv -f /tmp/personal-trainer-env-backup .env
+                echo "Restored remote .env from backup"
+              else
+                echo "ERROR: remote .env is missing and no backup exists" >&2
+                exit 1
+              fi
+            fi
+
             if [ ! -d .venv ]; then
               python3 -m venv .venv
             fi
@@ -71,10 +93,8 @@ jobs:
             fi
 
             if ! sudo -n /usr/bin/systemctl restart personal-trainer; then
-              echo "ERROR: passwordless sudo is not configured for deploy to restart personal-trainer." >&2
-              echo "On the droplet, as root, add this sudoers rule:" >&2
-              echo "  deploy ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart personal-trainer" >&2
-              echo "Then re-run this workflow." >&2
+              echo "ERROR: failed to restart personal-trainer (sudo or systemd)." >&2
+              echo "Check /home/deploy/personal-trainer/.env and the service/journal on the droplet." >&2
               exit 1
             fi
 
