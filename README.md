@@ -54,6 +54,7 @@ Detailed docs live in `/docs/`:
 - [post-workout.md](docs/post-workout.md) — reconciliation and feedback
 - [tests.md](docs/tests.md) — running the pytest suite
 - [repository-layout.md](docs/repository-layout.md) — file and directory map
+- [deployment.md](docs/deployment.md) — deploy to an always-on VPS with Caddy HTTPS + GitHub Actions CI/CD
 
 ## Running tests
 
