@@ -278,7 +278,7 @@ echo 'deploy ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart personal-trainer' | 
 sudo chmod 0440 /etc/sudoers.d/deploy-pt
 sudo visudo -cf /etc/sudoers.d/deploy-pt
 ```
-Otherwise the restart step fails with a clear error. The workflow excludes `.env`/`.env.*` from rsync, backs the remote `.env` up to `/tmp/personal-trainer-env-backup` before the rsync, and restores it if the rsync removes it, so a deploy cannot delete the secret. If a deploy fails with a missing `.env`, check that you reran the latest commit (older runs before the exclusion can delete it), restore `.env`, and rerun. If you change Open WebUI config, do it manually (or extend the remote block to restart it).
+Otherwise the restart step fails with a clear error. The workflow excludes `.env`/`.env.*` from rsync, backs the remote `.env` up to `/tmp/personal-trainer-env-backup` before the rsync, and restores it if the rsync removes it, so a deploy cannot delete the secret. If a deploy fails with a missing `.env`, check that you reran the latest commit (older runs before the exclusion can delete it), restore `.env`, and rerun. The deploy step retries the restart up to 3 times and then waits up to 30s for `/health` before failing. If you change Open WebUI config, do it manually (or extend the remote block to restart it).
 
 ## 8. Verify the full stack
 
