@@ -35,7 +35,7 @@ class StorageConfig(BaseModel):
 class LLMConfig(BaseModel):
     provider: str = "openrouter"
     base_url: str = "https://openrouter.ai/api/v1"
-    model: str = "anthropic/claude-haiku-5.5"
+    model: str = "~anthropic/claude-haiku-latest"
     api_key_env: str = "OPENROUTER_API_KEY"
     temperature: float = 0.4
     max_tokens: int = 4096

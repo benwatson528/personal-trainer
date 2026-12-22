@@ -77,6 +77,9 @@ class Workout:
     rows: list[SetRow] = field(default_factory=list)
     difficulty: dict[str, int] = field(default_factory=dict)
     skipped: list[str] = field(default_factory=list)
+    # Human adjustment note per exercise (non-neutral only); rendered to the
+    # Strong "Exercise Notes" column. Empty for neutral movements.
+    notes: dict[str, str] = field(default_factory=dict)
     # (exercise, original_target_kg, rounded_kg) for any weight that had to be
     # rounded up because it wasn't loadable from the athlete's equipment.
     adjustments: list[tuple[str, float, float]] = field(default_factory=list)
@@ -307,6 +310,7 @@ def prescribe(
     training_maxes: dict[str, float],
     equipment: Equipment,
     history: list[dict] | None = None,
+    extra_notes: dict[str, str] | None = None,
 ) -> Workout:
     """Build the full workout for (week, day)."""
     lifts = active_lifts(week, day)
@@ -318,6 +322,7 @@ def prescribe(
     t2a_table = rules.T2A_WEEKS[tw]
     t2_rm, t3_rm = rules.MRS_WEEKS[tw]
     scores = dict(difficulty or {})
+    notes = dict(extra_notes or {})
     history = history or []
     adjustments: list[tuple[str, float, float]] = []
 
@@ -332,6 +337,8 @@ def prescribe(
             continue
         multiplier = DIFFICULTY_MULTIPLIER.get(score, 1.0)
         workout.difficulty[lift.name] = score
+        if note := notes.get(lift.name):
+            workout.notes[lift.name] = note
 
         if lift.tier == "T1":
             workout.rows += _t1_rows(
@@ -386,12 +393,18 @@ def _row_record(workout: Workout, row: SetRow, timestamp: str) -> dict[str, str]
 
 
 def render_csv(workout: Workout, timestamp: str, headers: list[str] | None = None) -> str:
-    """Render the workout as a Strong CSV in the given (or canonical) column order."""
+    """Render the workout as a Strong CSV in the given (or canonical) column order.
+
+    The "Exercise Notes" column is a single field per exercise in Strong, so it
+    carries one human adjustment note per movement (empty when programmed as
+    written) rather than the per-set tier labels.
+    """
     columns = list(headers) if headers else list(_COLUMNS)
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
     writer.writerow(columns)
     for row in workout.rows:
         record = _row_record(workout, row, timestamp)
+        record["Exercise Notes"] = workout.notes.get(row.exercise, "")
         writer.writerow([record.get(column, "") for column in columns])
     return out.getvalue()

@@ -153,8 +153,10 @@ export OPENROUTER_API_KEY=sk-or-...
 ```
 
 The model is configurable via `config/config.yaml` (`llm.model`) — currently
-`anthropic/claude-haiku-5.5`. `price_in`/`price_out` are used only to log cost,
-never to route.
+`~anthropic/claude-haiku-latest` (OpenRouter's default-variant alias, so it
+tracks the latest Haiku without pin updates; use an explicit version like
+`anthropic/claude-haiku-5.5` to pin). `price_in`/`price_out` are used only to
+log cost, never to route.
 
 ### Storage backends
 

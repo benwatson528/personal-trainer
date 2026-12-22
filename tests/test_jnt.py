@@ -5,6 +5,7 @@ edit to the tables cannot silently change what gets prescribed. No LLM is
 involved anywhere here.
 """
 
+import csv
 from pathlib import Path
 
 import pytest
@@ -227,6 +228,39 @@ def test_render_csv_uses_the_template_column_order(strong_service):
     schema = strong_service.schema("jnt_2")
     text = render_csv(build(1), "2026-01-01 10:00:00", headers=schema.headers)
     assert text.splitlines()[0] == ",".join(schema.headers)
+
+
+def test_short_note_strips_request_meta_phrasings():
+    from personal_trainer.jnt.difficulty import _short_note
+
+    note = _short_note("Backed off about 10% at the athlete's request because their knees have been acting up.")
+    assert "per request" not in note and "at the athlete's request" not in note
+    assert note.startswith("Backed off about 10%")
+    assert _short_note("10% easier per request, knees acting up") == "10% easier knees acting up"
+    assert _short_note("5% harder than programmed") == "5% harder than programmed"
+    assert len(_short_note("x" * 200)) <= 61  # hard cap + ellipsis
+
+
+def test_render_csv_leaves_exercise_notes_empty_when_programmed_as_written():
+    workout = build(1)
+    text = render_csv(workout, "2026-01-01 10:00:00")
+    rows = list(csv.DictReader(text.splitlines()))
+    assert all(r["Exercise Notes"] == "" for r in rows)
+
+
+def test_render_csv_puts_the_human_adjustment_note_per_exercise():
+    workout = build(1, difficulty={"Squat (Barbell)": 3})
+    workout.notes["Squat (Barbell)"] = "10% lighter due to a recent leg injury"
+    text = render_csv(workout, "2026-01-01 10:00:00")
+    rows = list(csv.DictReader(text.splitlines()))
+    squat_notes = {r["Exercise Notes"] for r in rows if r["Exercise"] == "Squat (Barbell)"}
+    assert squat_notes == {"10% lighter due to a recent leg injury"}, squat_notes
+    # Other movements stay clean.
+    assert all(
+        r["Exercise Notes"] == ""
+        for r in rows
+        if r["Exercise"] != "Squat (Barbell)"
+    )
 
 
 # --------------------------------------------------------------- requests

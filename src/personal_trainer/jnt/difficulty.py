@@ -48,6 +48,9 @@ class DifficultyResult:
     scores: dict[str, int] = field(default_factory=dict)
     # Only the exercises the athlete explicitly asked to change (score != 4).
     requested: dict[str, int] = field(default_factory=dict)
+    # Short human reason for each non-neutral score, e.g.
+    # "10% lighter due to a recent leg injury". Empty when the LLM gave none.
+    notes: dict[str, str] = field(default_factory=dict)
     # Exercises named in the request but not programmed that day.
     unmatched: list[str] = field(default_factory=list)
 
@@ -72,11 +75,17 @@ Rules:
 Return JSON only, exactly:
 {"scores": {"<exercise>": <1-5>, ...},
  "requested": {"<exercise>": <1-5>, ...},
- "unmatched": ["<exercise name they mentioned that isn't programmed today>", ...]}
+ "notes": {"<exercise>": "<short human reason, only where score != 4>"},
+ "unmatched": ["<exercise name they mentioned that isn't programmed today>"]}
 
 with one entry in "scores" for every exercise listed. "requested" lists only
-the movements whose score came from an explicit request (not from notes), and
-"unmatched" lists any movement they named that is not programmed today. Nothing else."""
+the movements whose score came from an explicit request (not from notes),
+"notes" gives one very short phrase per movement that is not 4 — at most
+about 8 words, no meta-commentary, and do NOT mention the request, the
+athlete, or that anything was "asked for". Just the change and why, e.g.
+"10% lighter due to knee trouble" or "5% harder than programmed". Omit it
+when there is nothing to say), and "unmatched" lists any
+movement they named that is not programmed today. Nothing else."""
 
 
 def _parse_scores(content: str) -> DifficultyResult:
@@ -107,9 +116,16 @@ def _parse_scores(content: str) -> DifficultyResult:
             for exercise, value in requested_raw.items():
                 if str(exercise) in scores:
                     requested[str(exercise)] = _clamp(value)
+        raw_notes = parsed.get("notes", {})
+        notes = {}
+        if isinstance(raw_notes, dict):
+            for exercise, value in raw_notes.items():
+                text = str(value).strip()
+                if text and str(exercise) in scores:
+                    notes[str(exercise)] = text
         unmatched_raw = parsed.get("unmatched", [])
         unmatched = [str(u) for u in unmatched_raw] if isinstance(unmatched_raw, list) else []
-        return DifficultyResult(scores=scores, requested=requested, unmatched=unmatched)
+        return DifficultyResult(scores=scores, requested=requested, notes=notes, unmatched=unmatched)
     return DifficultyResult()
 
 
@@ -121,6 +137,38 @@ def _clamp(value) -> int:
     if score < MIN_SCORE or score > MAX_SCORE:
         return NEUTRAL_SCORE
     return score
+
+
+def _short_note(text: str, limit: int = 60) -> str:
+    """Collapse a model note to one concise line (hard guard against verbosity).
+
+    Strips meta-phrasings the model tends to add ("per request", "at the
+    athlete's request") so the CSV reads as a plain coaching note.
+    """
+    flat = " ".join(str(text).split())
+    lowered = flat.lower()
+    for phrase in (
+        "per request",
+        "at the athlete's request",
+        "at the athletes request",
+        "per the athlete's request",
+        "per the athletes request",
+        "as requested",
+        "because they asked",
+        "since they asked",
+    ):
+        if phrase in lowered:
+            flat = flat.replace(phrase, "")
+            # Tidy the seams left by the removal: stray commas, doubled spaces.
+            flat = flat.replace(",", " ")
+            flat = " ".join(flat.split())
+            break
+    if len(flat) <= limit:
+        return flat
+    cut = flat[:limit]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(",;:-") + "…"
 
 
 def score_difficulty(
@@ -191,4 +239,9 @@ def score_difficulty(
         for exercise, score in result.requested.items()
         if exercise in scores and score != NEUTRAL_SCORE
     }
-    return DifficultyResult(scores=scores, requested=requested, unmatched=result.unmatched)
+    notes = {
+        exercise: _short_note(text)
+        for exercise, text in result.notes.items()
+        if exercise in scores and scores[exercise] != NEUTRAL_SCORE
+    }
+    return DifficultyResult(scores=scores, requested=requested, notes=notes, unmatched=result.unmatched)

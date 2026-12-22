@@ -20,7 +20,10 @@ llm:
   provider: openrouter
   base_url: https://openrouter.ai/api/v1
   # Replaceable without changing PT architecture.
-  model: anthropic/claude-haiku-5.5
+  # `~` prefix = OpenRouter "default variant" alias, so this tracks the latest
+  # Haiku instead of pinning a version number. Swap in an explicit version
+  # (e.g. anthropic/claude-haiku-5.5) if you ever want to pin.
+  model: ~anthropic/claude-haiku-latest
   # Name of the environment variable that provides the LLM API key.
   api_key_env: OPENROUTER_API_KEY
   temperature: 0.4

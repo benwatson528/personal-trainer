@@ -6,6 +6,7 @@ programme position, ask the LLM *only* for a per-exercise difficulty score, buil
 and validate the Strong CSV, and save it. The LLM never writes the CSV.
 """
 
+import csv
 import json
 
 import pytest
@@ -35,12 +36,15 @@ BROKEN_CSV = (
 )
 
 
-def scores(mapping: dict, requested: dict | None = None, unmatched: list | None = None) -> object:
+def scores(mapping: dict, requested: dict | None = None, unmatched: list | None = None,
+           notes: dict | None = None) -> object:
     payload = {"scores": mapping}
     if requested is not None:
         payload["requested"] = requested
     if unmatched is not None:
         payload["unmatched"] = unmatched
+    if notes is not None:
+        payload["notes"] = notes
     return make_llm_response(json.dumps(payload))
 
 
@@ -97,6 +101,20 @@ def test_score_one_skips_the_movement(strong_service, storage, stub_llm):
     # Skip is an explicit override the LLM surfaced in the requested map.
     assert result.difficulty["Squat (Barbell)"] == 1
     assert result.request_overrides == {"Squat (Barbell)": 1}
+
+
+def test_exercise_notes_carry_the_human_adjustment_reason(strong_service, storage, stub_llm):
+    _note_a_session(storage, "Squat (Barbell): ['97.5x10']\nnotes: {Squat (Barbell): 'legs felt rough after a leg injury'}\n")
+    stub_llm.responses = [scores(
+        {"Squat (Barbell)": 3},
+        notes={"Squat (Barbell)": "10% lighter due to a recent leg injury"},
+    )]
+    result = strong_service.generate("jnt_2")
+    assert result.success, result.errors
+    rows = list(csv.DictReader(result.csv.splitlines()))
+    squat_notes = {r["Exercise Notes"] for r in rows if r["Exercise"] == "Squat (Barbell)"}
+    assert squat_notes == {"10% lighter due to a recent leg injury"}
+    assert all(r["Exercise Notes"] == "" for r in rows if r["Exercise"] != "Squat (Barbell)")
 
 
 def test_unparseable_difficulty_defaults_to_neutral(strong_service, storage, stub_llm):

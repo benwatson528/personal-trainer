@@ -129,6 +129,7 @@ class StrongGenerationService:
             user_request=user_request,
         )
         difficulty = plan.scores
+        notes = plan.notes
 
         try:
             workout = prescribe(
@@ -139,6 +140,7 @@ class StrongGenerationService:
                 training_maxes=training_maxes,
                 equipment=equipment,
                 history=history_records,
+                extra_notes=notes,
             )
         except ValueError as exc:
             return GenerationResult(success=False, errors=[str(exc)])
