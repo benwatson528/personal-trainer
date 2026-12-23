@@ -62,10 +62,11 @@ Return a difficulty score from 1 to 5 for every exercise listed:
   2 = back off about 50% (ONLY if they explicitly asked to go much lighter, or said they are injured or haven't trained in a long while)
   3 = back off about 10% (use this when the notes suggest they are tired, run down, or coming back after a break)
   4 = exactly as programmed (the default; use this when unsure, or when there is no clear reason)
-  5 = push about 5% harder (ONLY if they explicitly asked to push harder / go hard / increase)
+  5 = push about 5% harder (ONLY if they explicitly asked to push harder / go hard / increase; a general "I want to work out" / "train today" is NOT such a request)
 
 Rules:
 - From the notes alone you may only return 3 (tired/run down) or 4 (neutral). Never 1, 2 or 5 from notes — those need an explicit request.
+- Do NOT add weight or push harder just because the athlete said they want to work out or train today. Score 5 requires an explicit request to push harder, go hard, or increase weight. Without such a request, every movement stays at 4.
 - If the athlete's request names a movement and asks for something (skip, much lighter, go easy/light, push/harder), apply that to that movement. That request overrides the notes.
 - A whole-session statement ("light day", "hard day", "much lighter today") applies to every movement.
 - Judge ONLY from what they wrote: how sessions felt, niggles and pain, form cues, energy, sleep, and their explicit request. The weights and reps are context only — do NOT do any arithmetic and do NOT try to choose loads.
